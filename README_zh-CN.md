@@ -128,6 +128,8 @@ cppcryptfs 在没有 SE_SECURITY_NAME 权限的情况下似乎也能正常工作
 
 如果底层文件系统（例如通过 Samba 共享的 Linux 文件系统）不支持命名流，则可能需要“禁用命名流”选项。cppcryptfs 通常会在挂载时自动检测底层文件系统是否支持命名流。但是，在某些配置中，底层文件系统报告它支持命名流，但实际上并不支持。开发者在 Ubuntu 16.04 Samba 上进行了测试，没有遇到这个问题。添加此功能是为了帮助一个在不同 Linux 版本上遇到此问题的用户。如果你在使用 Samba 时遇到问题，并且想在创建文件系统后追溯禁用命名流，请参阅 https://github.com/bailey27/cppcryptfs/issues/63。
 
+“备份配置文件”“备份超长文件名”“备份目录IV”三个复选框默认都勾选。勾选后会在这些文件旁边保留一份副本（见本文档末尾的“备份文件”一段）。这个选择按文件系统保存在 gocryptfs.conf 里，之后也可以直接编辑配置文件来修改。所创建的文件系统根本没有这类文件时，对应的复选框会变灰：反向模式、纯文本文件名或确定性名称下没有 diriv，不使用长文件名时没有 .name 文件。
+
 然后转到“挂载”选项卡，选择一个驱动器号并选择你刚刚创建文件系统的文件夹。然后输入密码并点击“挂载”按钮。
 
 ![Alt text](/screenshots/screenshot_mount.png?raw=true "挂载选项卡")
@@ -468,6 +470,9 @@ cppcryptfsctl 在成功时将 ERRORLEVEL 设置为 0，发生错误时设置为 
   -V, --volumename=NAME       为文件系统指定卷名
   -T, --plaintext             使用明文文件名（默认是 AES256-EME 模式）
   --deterministicnames        禁用创建 gocryptfs.diriv 文件。
+  --configbackups 1|0         启用/禁用 gocryptfs.conf.bak 备份。默认禁用（0）
+  --dirivbackups 1|0          启用/禁用 gocryptfs.diriv.bak 备份。默认禁用（0）
+  --longnamebackups 1|0       启用/禁用 gocryptfs.longname.*.name.bak 备份。默认禁用（0）
   -S, --siv                   使用 AES256-SIV 进行数据加密（默认是 GCM 模式）
   -X, --chacha                使用 XChaCha20-Poly1305 进行数据加密（默认是 GCM 模式）
   -L, --longnames [1|0]       启用/禁用长文件名。默认启用（1）
@@ -488,6 +493,18 @@ cppcryptfsctl 在成功时将 ERRORLEVEL 设置为 0，发生错误时设置为 
 要获取 cppcryptfsctl 的版本，你必须指定初始化选项和 -v。例如，使用 cppcryptfsctl -I -v，否则它将尝试获取并打印正在运行的 cppcryptfs 实例的版本。
 
 有些选项在初始化和挂载时都通用（--config 和 --reverse）。
+
+备份文件：启用 --configbackups、--dirivbackups 或 --longnamebackups 后，cppcryptfs 会在加密目录中原文件旁边保留配置文件副本
+（gocryptfs.conf.bak）、每个目录的 IV 文件副本（gocryptfs.diriv.bak）以及 gocryptfs.longname.*.name 文件的副本
+（gocryptfs.longname.*.name.bak，它们保存长文件名条目对应的加密文件名）。cppcryptfs 会在挂载视图中隐藏这些文件，并且只在原文件丢失或损坏时使用它们。
+diriv 备份保存 16 字节的 IV，后面跟着该 IV 的 crc32，使用前会先校验。如果 diriv 文件本身还能读出来但与备份不一致，
+则由目录中的文件名来判定：只有当这些文件名用备份能解密、用现有 diriv 解不出来时，才会用备份替换现有 diriv；
+反过来，如果这些文件名用现有 diriv 能解密、用备份解不出来，则用现有 diriv 重写备份。
+配置文件备份在配置文件被替换时刷新（备份开关关闭时也会刷新），所以修改密码后能用新密码解锁备份，旧密码不能；无法刷新时会删除旧副本；
+备份缺失时会在下一次可写的成功挂载补写。
+`cppcryptfsctl --recover` 会把恢复前的配置文件另存为 `<配置文件>.recover.bak`，自动备份不会动它。
+gocryptfs 不认识这些文件，会把它们当作加密文件名处理，跳过并可能记录警告。如果同一个目录还要被 gocryptfs
+使用，请关闭对应的备份选项。
 
 注意：当使用选项的短格式时，在选项和其参数之间不应该使用等号。当使用选项的长格式时，等号是可选的。例如，以下这些用法都是可行的。
 
@@ -607,7 +624,7 @@ scryptn
 
 它会提示你输入主密钥，然后提示你输入新密码并确认新密码。
 
-此操作会覆盖目标配置文件中的主密钥。在执行此操作之前，它会对配置文件进行备份，备份文件的名称是在原配置文件名称后加上 `.bak`。如果 `.bak` 文件已经存在，它会提示你删除现有的 `.bak` 文件或将其移走。
+此操作会覆盖目标配置文件中的主密钥。在执行此操作之前，它会先复制恢复前的配置文件，副本名称是在原配置文件名称后加上 `.recover.bak`，因此自动生成的 `.bak` 备份不会被误认为该副本，也不会覆盖它。如果 `.recover.bak` 文件已经存在且内容不同，它会提示你删除现有文件或将其移走。
 
 如果你指定了 `--scryptn`，那么在恢复文件系统的同时也可以更改 `scryptn` 的值。
 

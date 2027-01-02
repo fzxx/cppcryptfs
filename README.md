@@ -142,6 +142,8 @@ You can right click on the mounted drive letter in File Explorer, select "Proper
 
 The "Disable named streams" option may be needed if the underlying filesystem (e.g. a Linux filesystem shared via Samba) does not support named streams.  cppcryptfs normally automatically detects (at mount time) if the underlying filesystem supports named streams. However, in some configurations, the underlying filesystem is reporting that it supports named streams when it actually does not.  The developer has tested with Ubuntu 16.04 Samba and does not have this problem.  This feature was added to help a user who was having this problem with a different Linux version.  Please see https://github.com/bailey27/cppcryptfs/issues/63 if you are having issues with Samba and would like to retro-actively disable named streams after creating your filesystem.
 
+The "Backup config file", "Backup .name files" and "Backup DirIVs" checkboxes are all checked by default. They keep a copy of those files next to them (see the "Backup files" paragraph near the end of this document). The choice is stored per filesystem in gocryptfs.conf, so it can also be changed later by editing the config file. A checkbox is grayed out when the filesystem being created has nothing of that kind: no diriv with plain text or deterministic names or in reverse mode, and no .name files without long file names.
+
 Then go to the "Mount" tab and select a drive letter and select the folder you
 just created the filesystem in.  Then enter the password and click on the "Mount" button.
 
@@ -520,6 +522,9 @@ Initializing (cppcryptfsctl only):
   -V, --volumename=NAME       specify volume name for filesystem
   -T, --plaintext             use plaintext filenames (default is AES256-EME)
   --deterministicnames        disable creation of gocryptfs.diriv files.
+  --configbackups 1|0         enable/disable gocryptfs.conf.bak backups. defaults to disabled (0)
+  --dirivbackups 1|0          enable/disable gocryptfs.diriv.bak backups. defaults to disabled (0)
+  --longnamebackups 1|0       enable/disable gocryptfs.longname.*.name.bak backups. defaults to disabled (0)
   -S, --siv                   use AES256-SIV for data encr (default is GCM)
   -X, --chacha                use XChaCha20-Poly1305 for data encr (default is GCM)
   -L, --longnames [1|0]       enable/disable LFNs. defaults to enabled (1)
@@ -541,6 +546,22 @@ When creating/initializing a filesystem, cppcryptfsctl will prompt for the passw
 To get the version of cppcryptfsctl, you must specify initialize and -v.  e.g. cppcryptfsctl -I -v, otherwise it will attempt to get and print the version of a running instance of cppcryptfs.
 
 Some options are common to both initializing and mounting (--config and --reverse).
+
+Backup files: with --configbackups, --dirivbackups or --longnamebackups enabled, cppcryptfs keeps a copy of the config file
+(gocryptfs.conf.bak), of each directory's IV file (gocryptfs.diriv.bak) and of the gocryptfs.longname.*.name files
+(gocryptfs.longname.*.name.bak, which hold the encrypted name of a long-named entry) next to the original in the encrypted
+directory. cppcryptfs hides these files in the
+mounted view and only uses them when the original file is lost or damaged. A diriv backup holds the 16 byte IV followed by a
+crc32 of the IV, which is checked before the backup is used. When a backup differs from a diriv file that is still readable, the
+names in the directory decide: the backup replaces the diriv only when those names decrypt with the backup and not with the diriv
+in place, and the backup is rewritten from the diriv when the names decrypt with the diriv and not with the backup. The config
+backup is refreshed whenever the config file is replaced, even with backups turned off, so after a password change the new
+password is what unlocks the backup (the old one does not); a copy that can't be refreshed is removed instead, and a missing
+copy is created on the next successful mount that can write. cppcryptfsctl --recover
+keeps the config file from before the recovery in a separate <config>.recover.bak file that the automatic backup never touches.
+gocryptfs does not know these files and will treat them as
+encrypted file names, skipping them and possibly logging a warning. If a directory is also used by gocryptfs, turn the corresponding
+backup off.
 
 Note: when using the short version of the option, you should not use the equal sign between the option and its argument.  When using the long version of the option, the equal sign is optional. e.g. these will work
 
@@ -669,7 +690,7 @@ cppcryptfsctl --recover PATH
 
 It will prompt for you to enter the master key, and then it will prompt for you to enter the new password and confirm the new password.
 
-This operation overrwrites the master key in the target config file.  It makes a backup of the config file before doing this. The backup is named by appending .bak to the name of the config file. If the .bak file already exists, it asks for you to delete the existing .bak file or move it out of the way.
+This operation overrwrites the master key in the target config file.  It makes a copy of the config file from before the recovery. The copy is named by appending .recover.bak to the name of the config file, so an automatic .bak backup is never mistaken for it and does not replace it. If a .recover.bak file already exists with different contents, it asks for you to delete the existing file or move it out of the way.
 
 If you specify --scryptn, then scryptn can be changed at the same time you recover the filesystem.
 

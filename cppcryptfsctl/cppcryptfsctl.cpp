@@ -167,6 +167,12 @@ static int do_self_args(int argc, wchar_t* const argv[])
 
     bool deterministicnames = false;
 
+    bool configbackups = false;
+
+    bool dirivbackups = false;
+
+    bool longnamebackups = false;
+
     int scryptn = 0;
 
     LockZeroBuffer<wchar_t> password(PASSWORD_BUFLEN, false);
@@ -189,6 +195,10 @@ static int do_self_args(int argc, wchar_t* const argv[])
     {
         {L"init",   required_argument,  0, 'I'},  
         {L"deterministicnames",   no_argument,  0, 'd'},
+        // these three are long-option only, they have no short form
+        {L"configbackups",  required_argument, 0, 'G' },
+        {L"dirivbackups",  required_argument, 0, 'B'},
+        {L"longnamebackups",  required_argument, 0, 'J'},
         {L"config", required_argument, 0, 'c' },      
         {L"reverse",  no_argument, 0, 's' },
         {L"plaintextnames",  no_argument, 0, 'T' },
@@ -255,6 +265,18 @@ static int do_self_args(int argc, wchar_t* const argv[])
             break;
         case 'd':
             deterministicnames = true;
+            break;
+        case 'G':
+            if (get_binary_flag("configbackups", optarg, configbackups) != 0)
+                return 1;
+            break;
+        case 'B':
+            if (get_binary_flag("dirivbackups", optarg, dirivbackups) != 0)
+                return 1;
+            break;
+        case 'J':
+            if (get_binary_flag("longnamebackups", optarg, longnamebackups) != 0)
+                return 1;
             break;
         case 'c':
             config_path = optarg;
@@ -382,7 +404,7 @@ static int do_self_args(int argc, wchar_t* const argv[])
             return 1;
         }        
     
-        bool result = config.create(fs_path.c_str(), config_path.c_str(), password.m_buf, !plaintext_names, plaintext_names, longnames, reverse || siv, chacha, reverse, scryptn ? scryptn : DEFAULT_SCRYPTN, volume_name.c_str(), !streams, longnamemax, deterministicnames, mes);
+        bool result = config.create(fs_path.c_str(), config_path.c_str(), password.m_buf, !plaintext_names, plaintext_names, longnames, reverse || siv, chacha, reverse, scryptn ? scryptn : DEFAULT_SCRYPTN, volume_name.c_str(), !streams, longnamemax, deterministicnames, configbackups, dirivbackups, longnamebackups, mes);
 
         if (!result) {
             wcerr << mes << endl;
@@ -405,13 +427,20 @@ static int do_self_args(int argc, wchar_t* const argv[])
 
         wstring mes;
 
-        if (!config.read(mes, recover_path.c_str())) {
+        // the encrypted key of a config that is being recovered can be
+        // truncated or otherwise the wrong length, and this is what the master
+        // key replaces below, so it is loaded as it is here
+        if (!config.read(mes, recover_path.c_str(), false, true)) {
             wcerr << mes << endl;
             return 1;
         }        
 
-        wstring bak = recover_path + L".bak";
-        if (::PathFileExists(bak.c_str())) {
+        // the rollback copy goes to a name of its own, so the automatic config
+        // backup (.bak) never overwrites it, no matter how many writable
+        // mounts happen before the user has tested the recovered fs
+        wstring bak = recover_path + CONFIG_RECOVER_BAK_SUFFIX;
+        bool bak_exists = ::PathFileExists(bak.c_str()) != FALSE;
+        if (bak_exists && !files_are_identical(recover_path, bak)) {
             wcerr << bak << L" exists.  Please delete or move out of the way." << endl;
             return 1;
         }       
@@ -486,7 +515,7 @@ static int do_self_args(int argc, wchar_t* const argv[])
             return 1;
         }
 
-        if (!::CopyFile(recover_path.c_str(), bak.c_str(), TRUE)) {
+        if (!bak_exists && !::CopyFile(recover_path.c_str(), bak.c_str(), TRUE)) {
             wcerr << L"unable to backup " << recover_path << endl;
             return 1;
         }
@@ -494,9 +523,15 @@ static int do_self_args(int argc, wchar_t* const argv[])
         if (config.m_VolumeName.length() > 0) {
             wcerr << L"warning: ignoring volume name in recovery config file." << endl;           
         }
-        if (!config.write_updated_config_file(base64key.c_str(), scryptSalt.c_str(), scryptn)) {
+        bool old_bak_left = false;
+
+        if (!config.write_updated_config_file(base64key.c_str(), scryptSalt.c_str(), scryptn, &old_bak_left)) {
             wcerr << L"failed to update encrypted key" << endl;
             return 1;
+        }
+
+        if (old_bak_left) {
+            wcerr << L"warning: " << recover_path << L".bak still holds the previous key; delete it, it opens with the old password" << endl;
         }
 
         std::wcout << L"key encrypted with new password written to " << recover_path << endl;
@@ -609,17 +644,20 @@ static int do_self_args(int argc, wchar_t* const argv[])
         string base64key;
         string scryptSalt;
 
-        if (scryptn != 0)
-            dummyConfig.m_N = 1 << scryptn;
-        
         if (!dummyConfig.encrypt_key(newpassword.m_buf, config.GetMasterKey(), base64key, scryptSalt, mes)) {
             wcerr << mes << endl;
             return 1;
         }   
 
-        if (!config.write_updated_config_file(base64key.c_str(), scryptSalt.c_str(), scryptn)) {
+        bool old_bak_left = false;
+
+        if (!config.write_updated_config_file(base64key.c_str(), scryptSalt.c_str(), scryptn, &old_bak_left)) {
             wcerr << "failed to update encrypted key" << endl;
             return 1;
+        }
+
+        if (old_bak_left) {
+            wcerr << L"warning: " << change_password_path << L".bak still holds the previous key; delete it, it opens with the old password" << endl;
         }
 
         std::wcout << L"password changed" << endl;

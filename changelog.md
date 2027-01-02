@@ -2,6 +2,15 @@
 
 Changelog
 ------------
+v1.4.5.3 29 Dec 2026
+* Added automatic backups of the config file (gocryptfs.conf.bak), diriv files
+  (gocryptfs.diriv.bak) and longname .name files (gocryptfs.longname.*.name.bak),
+  and restore from these backups when the original is lost or damaged.
+  The create dialog has a checkbox for each of them, checked by default;
+  EnableConfigBackups, EnableDirIVBackups and EnableLongNameBackups in
+  gocryptfs.conf select them per filesystem.
+* Adjust the UI.
+
 v1.4.5.2 7 Nov 2026
 * Fixed issue #168 using deterministic file names option in reverse mode.
 * Fixed issue #176 stale diriv cache entries after dir rename.

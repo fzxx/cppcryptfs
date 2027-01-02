@@ -36,6 +36,7 @@ THE SOFTWARE.
 
 #include "cryptconfig.h"
 #include <assert.h>
+#include <string.h>
 #include <Shlwapi.h>
 
 // min() and max() macros cause compiler warnings with rapidjson
@@ -69,10 +70,46 @@ THE SOFTWARE.
 
 CryptConfig::CryptConfig()
 {
+	m_pKeyBuf = NULL;
+	m_pGcmContentKey = NULL;
+	m_pChaChaContentKey = NULL;
+
+	reset();
+}
+
+// drop everything that came from a config file, so read() can run again on
+// this object after a damaged config has been replaced by its .bak backup
+void CryptConfig::reset()
+{
+	// free key buffers from an earlier read. nothing has been encrypted with
+	// them at this point, so the manager can forget them
+	if (m_pKeyBuf) {
+		if (!m_keybuf_manager.IsFinalized()) {
+			m_keybuf_manager.UnregisterBuf(m_pKeyBuf);
+			delete m_pKeyBuf;
+		}
+		m_pKeyBuf = NULL;
+	}
+
+	if (m_pGcmContentKey) {
+		if (!m_keybuf_manager.IsFinalized()) {
+			m_keybuf_manager.UnregisterBuf(m_pGcmContentKey);
+			delete m_pGcmContentKey;
+		}
+		m_pGcmContentKey = NULL;
+	}
+
+	if (m_pChaChaContentKey) {
+		if (!m_keybuf_manager.IsFinalized()) {
+			m_keybuf_manager.UnregisterBuf(m_pChaChaContentKey);
+			delete m_pChaChaContentKey;
+		}
+		m_pChaChaContentKey = NULL;
+	}
+
 	m_N = 0;
 	m_R = 0;
 	m_P = 0;
-	
 
 	m_PlaintextNames = false;
 	m_DirIV = false;
@@ -85,20 +122,29 @@ CryptConfig::CryptConfig()
 	m_HKDF = false;
 	m_reverse = false;
 	m_LongNameMax = MAX_LONGNAMEMAX;
-	
-	m_pKeyBuf = NULL;
 
 	m_Version = 0;
 
 	m_serial = DEFAULT_VOLUME_SERIAL_NUMBER;
 
-	m_pGcmContentKey = NULL;
-
-	m_pChaChaContentKey = NULL;
-
 	m_fs_feature_disable_mask = 0;
 
 	m_DenyAccessToOthers = false;
+
+	m_ConfigBackups = false;
+	m_DirIVBackups = false;
+	m_LongNameBackups = false;
+
+	m_VolumeName.clear();
+	m_encrypted_key.clear();
+	m_encrypted_key_salt.clear();
+
+	m_configPath.clear();
+	m_sessionOnlyRestore = false;
+	m_preferredConfigPath.clear();
+	m_preferredNotOpened = false;
+
+	m_readFailure = ReadFailure::None;
 }
 
 
@@ -111,25 +157,36 @@ CryptConfig::~CryptConfig()
 
 
 bool
-CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
+CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse, bool recover_from_master_key)
 {
+	reset();
+
+	// anything that prevents the config from being read counts as damage
+	// unless a specific failure below says otherwise. only damage can be
+	// repaired from a .bak backup
+	m_readFailure = ReadFailure::Damaged;
 
 	auto File = cppcryptfs::unique_ptr(static_cast<FILE*>(nullptr), fclose);
 	FILE *fl = NULL;
 
 	if (config_file_path) {
-		
+
+		// set this before trying to open so restore_config_from_bak()
+		// knows where to look even if the config file can't be opened
+		m_configPath = config_file_path;
+		m_reverse = reverse;
+
 		if (_wfopen_s(&fl, config_file_path, L"rb")) {
 			mes = LocUtils::GetStringFromResources(IDS_FAILED_OPEN_CONF);
 			return false;
 		}
-		m_configPath = config_file_path;
-		m_reverse = reverse;
 	} else {
 
 		wstring config_path;
 
 		if (m_basedir.size() < 1) {
+			// nothing to look at, so there is no .bak next to it either
+			m_readFailure = ReadFailure::Unsupported;
 			mes = LocUtils::GetStringFromResources(IDS_NOT_CONF_DIR_EMPTY);
 			return false;
 		}
@@ -141,18 +198,27 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 
 		wstring config_file = config_path + REVERSE_CONFIG_NAME;
 
+		// remember the first choice, so a .bak next to the reverse config
+		// is used even when the forward config name had to be tried instead.
+		// m_preferredNotOpened is set only when neither config name could be
+		// opened; a .bak next to the preferred path is a recovery candidate
+		// in that case alone
+		m_preferredConfigPath = config_file;
+
+		m_configPath = config_file;
+
 		if (_wfopen_s(&fl, &config_file[0], L"rb")) {
 			config_file = config_path + CONFIG_NAME;
+			m_configPath = config_file;
 			if (_wfopen_s(&fl, &config_file[0], L"rb")) {
+				m_preferredNotOpened = true;
 				mes = LocUtils::GetStringFromResources(IDS_FAILED_OPEN_CONF);
 				return false;
 			}
 			m_reverse = false;
-		} else {	
+		} else {
 			m_reverse = true;
 		}
-
-		m_configPath = config_file;
 	}
 
 	File.reset(fl);
@@ -165,6 +231,8 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 	long filesize = ftell(fl);
 
 	if (filesize > MAX_CONFIG_FILE_SIZE) {
+		// a config this large is not something an older .bak should replace
+		m_readFailure = ReadFailure::Unsupported;
 		mes = LocUtils::GetStringFromResources(IDS_CONF_TOO_BIG);
 		return false;
 	}
@@ -184,13 +252,14 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 	char* buf = buf_rsc.get();	
 
 	if (!buf) {
+		m_readFailure = ReadFailure::Resource;
 		mes = LocUtils::GetStringFromResources(IDS_CANNOT_ALLOCATE_BUFFER_CONF);
 		return false;
 	}
 
 	size_t len = fread(buf, 1, filesize, fl);
 
-	if (len < 0) {
+	if (len != static_cast<size_t>(filesize)) {
 		mes = LocUtils::GetStringFromResources(IDS_RAED_ERR_CONF);
 		return false;
 	}
@@ -208,93 +277,24 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 
 	bool bret = true;
 
-	m_warning.clear();
-
 	try {
 
-		if (!d.HasMember("EncryptedKey") || !d["EncryptedKey"].IsString()) {
-			mes = LocUtils::GetStringFromResources(IDS_KEY_MISSING_IN_CONF);
-			throw (-1);
-		}
-
-		rapidjson::Value& v = d["EncryptedKey"];
-
-		if (!base64_decode(v.GetString(), m_encrypted_key, false, true)) {
-			mes = LocUtils::GetStringFromResources(IDS_FAILED_BASE64_DECODE_KEY);
-			throw (-1);
-		}
-
-		if (!d.HasMember("ScryptObject") || !d["ScryptObject"].IsObject()) {
-			mes = LocUtils::GetStringFromResources(IDS_SCRYPTOBJECT_MISSING_IN_CONF);
-			throw (-1);
-		}
-
-		rapidjson::Value& scryptobject = d["ScryptObject"];
-
-
-		if (!base64_decode(scryptobject["Salt"].GetString(), m_encrypted_key_salt, false, true)) {
-			mes = LocUtils::GetStringFromResources(IDS_FAILED_BASE64_DECODE_SALT);
-			throw (-1);
-		}
-
-		const char *sstuff[] = { "N", "R", "P", "KeyLen" };
-
-		int i;
-
-		for (i = 0; i < sizeof(sstuff) / sizeof(sstuff[0]); i++) {
-			if (scryptobject[sstuff[i]].IsNull() || !scryptobject[sstuff[i]].IsInt()) {
-				mes = LocUtils::GetStringFromResources(IDS_INVALID_SCRYPTOBJECT);
-				throw (-1);
-			}
-		}
-
-		m_N = scryptobject["N"].GetInt();
-		m_R = scryptobject["R"].GetInt();
-		m_P = scryptobject["P"].GetInt();
-		int keyLen = scryptobject["KeyLen"].GetInt();
-
-		if (keyLen != 32) {
-			mes = LocUtils::GetStringFromResources(IDS_INVALID_KEYLEN);
-			throw(-1);
-		}
-
-		m_pKeyBuf = new LockZeroBuffer<unsigned char>(keyLen, false);
-
-		if (!m_pKeyBuf->IsLocked()) {
-			mes = LocUtils::GetStringFromResources(IDS_FAILED_LOCK_BUFFER_READ_CONF);
-			throw(-1);
-		}
-
-		m_keybuf_manager.RegisterBuf(m_pKeyBuf);
-
-		if (d["Version"].IsNull() || !d["Version"].IsInt()) {
+		// what this build can read at all is settled first: the format version
+		// and the feature flags decide whether the file is one a .bak may
+		// replace. reading them before the fields they describe keeps a field
+		// error (e.g. a missing Salt) from passing for damage and letting an
+		// older config take over a file this build just doesn't understand
+		if (!d.HasMember("Version") || !d["Version"].IsInt()) {
 			mes = LocUtils::GetStringFromResources(IDS_INVALID_VERSION_IN_CONF);
 			throw (-1);
 		}
 
-		rapidjson::Value& version = d["Version"];
+		m_Version = d["Version"].GetInt();
 
-		m_Version = version.GetInt();
-
-		if (d.HasMember("VolumeName") && !d["VolumeName"].IsNull() && d["VolumeName"].IsString()) {
-			rapidjson::Value& volume_name = d["VolumeName"];
-			string utf8name;
-			utf8name = volume_name.GetString();
-			wstring storage;
-			const WCHAR *vname = utf8_to_unicode(&utf8name[0], storage);
-			if (vname)
-				m_VolumeName = vname;
-		}
-
-		if (d.HasMember("FsFeatureDisableMask") && !d["FsFeatureDisableMask"].IsNull() && d["FsFeatureDisableMask"].IsString()) {
-			rapidjson::Value& fs_val = d["FsFeatureDisableMask"];
-			string fs_str = fs_val.GetString();
-			try {
-				m_fs_feature_disable_mask = stoul(fs_str, nullptr, 16);
-			} catch (std::invalid_argument&) {
-				mes = LocUtils::GetStringFromResources(IDS_INVALID_FSFEATUREDISABLEMASK);
-				throw(-1);
-			}
+		if (m_Version != 2) {
+			// this build only handles version 2. anything else is not damage a
+			// .bak may repair
+			m_readFailure = ReadFailure::Unsupported;
 		}
 
 		bool hasLongNameMaxFlag = false;
@@ -328,19 +328,18 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 					} else {
 						// Unknown feature flags are fatal: the volume's data layout
 						// may use an algorithm cppcryptfs does not implement, and
-						// mounting anyway could silently misread data.
+						// mounting anyway could silently misread data. an older
+						// backup must not take over here, so this is not damage
+						m_readFailure = ReadFailure::Unsupported;
 						wstring wflag;
 						if (utf8_to_unicode(itr->GetString(), wflag)) {
 							wchar_t buf[1024];
 							_snwprintf_s(buf, _countof(buf), _TRUNCATE, LocUtils::GetStringFromResources(IDS_UNKNOWN_FEATURE_FLAG).c_str(), wflag.c_str());
 
-							wstring strMsg(buf);
-							// record the warning so it can be shown to the user
-							m_warning += strMsg;
-							// also report it through the error message shown on failed mount
+							// report it through the error message shown on failed mount
 							if (!mes.empty())
 								mes += L" ";
-							mes += strMsg;
+							mes += buf;
 						} else {
 							if (!mes.empty())
 								mes += L" ";
@@ -350,31 +349,162 @@ CryptConfig::read(wstring& mes, const WCHAR *config_file_path, bool reverse)
 					}
 				}
 			}
+		}
 
-			if (hasLongNameMaxFlag) {
-				if (d.HasMember("LongNameMax") && !d["LongNameMax"].IsNull() && d["LongNameMax"].IsInt()) {
-					rapidjson::Value& lnm_val = d["LongNameMax"];
-					auto lnm = lnm_val.GetInt();
-					try {						
-						if (lnm < MIN_LONGNAMEMAX || lnm > MAX_LONGNAMEMAX) {
-							throw(std::invalid_argument("LongNameMax out of range"));
-						}
-						m_LongNameMax = lnm;
-					} catch (std::invalid_argument&) {
-						mes = LocUtils::GetStringFromResources(IDS_INVALID_LONGNAMEMAX);
-						throw(-1);
+		if (hasLongNameMaxFlag) {
+			if (d.HasMember("LongNameMax") && !d["LongNameMax"].IsNull() && d["LongNameMax"].IsInt()) {
+				rapidjson::Value& lnm_val = d["LongNameMax"];
+				auto lnm = lnm_val.GetInt();
+				try {						
+					if (lnm < MIN_LONGNAMEMAX || lnm > MAX_LONGNAMEMAX) {
+						throw(std::invalid_argument("LongNameMax out of range"));
 					}
-				} else {
-					mes = LocUtils::GetStringFromResources(IDS_NO_VALUE_LONGNAMEMAX);
+					m_LongNameMax = lnm;
+				} catch (std::invalid_argument&) {
+					m_readFailure = ReadFailure::Unsupported;
+					mes = LocUtils::GetStringFromResources(IDS_INVALID_LONGNAMEMAX);
 					throw(-1);
 				}
+			} else {
+				m_readFailure = ReadFailure::Unsupported;
+				mes = LocUtils::GetStringFromResources(IDS_NO_VALUE_LONGNAMEMAX);
+				throw(-1);
 			}
+		}
+
+		if (!d.HasMember("EncryptedKey") || !d["EncryptedKey"].IsString()) {
+			mes = LocUtils::GetStringFromResources(IDS_KEY_MISSING_IN_CONF);
+			throw (-1);
+		}
+
+		rapidjson::Value& v = d["EncryptedKey"];
+
+		if (!base64_decode(v.GetString(), m_encrypted_key, false, true)) {
+			mes = LocUtils::GetStringFromResources(IDS_FAILED_BASE64_DECODE_KEY);
+			throw (-1);
+		}
+
+		if (!d.HasMember("ScryptObject") || !d["ScryptObject"].IsObject()) {
+			mes = LocUtils::GetStringFromResources(IDS_SCRYPTOBJECT_MISSING_IN_CONF);
+			throw (-1);
+		}
+
+		rapidjson::Value& scryptobject = d["ScryptObject"];
+
+		// GetString() is only valid on a string, so a missing or non-string
+		// Salt has to be rejected here and not read
+		if (!scryptobject.HasMember("Salt") || !scryptobject["Salt"].IsString()) {
+			mes = LocUtils::GetStringFromResources(IDS_INVALID_SCRYPTOBJECT);
+			throw (-1);
+		}
+
+		if (!base64_decode(scryptobject["Salt"].GetString(), m_encrypted_key_salt, false, true)) {
+			mes = LocUtils::GetStringFromResources(IDS_FAILED_BASE64_DECODE_SALT);
+			throw (-1);
+		}
+
+		const char *sstuff[] = { "N", "R", "P", "KeyLen" };
+
+		int i;
+
+		for (i = 0; i < sizeof(sstuff) / sizeof(sstuff[0]); i++) {
+			// rapidjson's operator[] asserts in a debug build when the member
+			// does not exist, so check first: a config missing one of these
+			// numbers has to be reported as damaged, not crash the process
+			if (!scryptobject.HasMember(sstuff[i]) || !scryptobject[sstuff[i]].IsInt()) {
+				mes = LocUtils::GetStringFromResources(IDS_INVALID_SCRYPTOBJECT);
+				throw (-1);
+			}
+		}
+
+		m_N = scryptobject["N"].GetInt();
+		m_R = scryptobject["R"].GetInt();
+		m_P = scryptobject["P"].GetInt();
+		int keyLen = scryptobject["KeyLen"].GetInt();
+
+		// scrypt needs N > 1 and a power of two, and R, P > 0. a damaged value
+		// would otherwise fail later during key derivation, where a .bak
+		// restore is no longer attempted
+		if (m_N < 2 || (m_N & (m_N - 1)) != 0 || m_R < 1 || m_P < 1) {
+			mes = LocUtils::GetStringFromResources(IDS_INVALID_SCRYPTOBJECT);
+			throw(-1);
+		}
+
+		if (keyLen != 32) {
+			m_readFailure = ReadFailure::Unsupported;
+			mes = LocUtils::GetStringFromResources(IDS_INVALID_KEYLEN);
+			throw(-1);
+		}
+
+		m_pKeyBuf = new LockZeroBuffer<unsigned char>(keyLen, false);
+
+		if (!m_pKeyBuf->IsLocked()) {
+			m_readFailure = ReadFailure::Resource;
+			mes = LocUtils::GetStringFromResources(IDS_FAILED_LOCK_BUFFER_READ_CONF);
+			throw(-1);
+		}
+
+		m_keybuf_manager.RegisterBuf(m_pKeyBuf);
+
+		if (d.HasMember("VolumeName") && !d["VolumeName"].IsNull() && d["VolumeName"].IsString()) {
+			rapidjson::Value& volume_name = d["VolumeName"];
+			string utf8name;
+			utf8name = volume_name.GetString();
+			wstring storage;
+			const WCHAR *vname = utf8_to_unicode(&utf8name[0], storage);
+			if (vname)
+				m_VolumeName = vname;
+		}
+
+		if (d.HasMember("FsFeatureDisableMask") && !d["FsFeatureDisableMask"].IsNull() && d["FsFeatureDisableMask"].IsString()) {
+			rapidjson::Value& fs_val = d["FsFeatureDisableMask"];
+			string fs_str = fs_val.GetString();
+			try {
+				m_fs_feature_disable_mask = stoul(fs_str, nullptr, 16);
+			} catch (std::exception&) {
+				mes = LocUtils::GetStringFromResources(IDS_INVALID_FSFEATUREDISABLEMASK);
+				throw(-1);
+			}
+		}
+
+		// per-filesystem backup switches. an absent or non-boolean value
+		// leaves the default (off) set by reset()
+		if (d.HasMember("EnableConfigBackups") && d["EnableConfigBackups"].IsBool()) {
+			m_ConfigBackups = d["EnableConfigBackups"].GetBool();
+		}
+
+		if (d.HasMember("EnableDirIVBackups") && d["EnableDirIVBackups"].IsBool()) {
+			m_DirIVBackups = d["EnableDirIVBackups"].GetBool();
+		}
+
+		if (d.HasMember("EnableLongNameBackups") && d["EnableLongNameBackups"].IsBool()) {
+			m_LongNameBackups = d["EnableLongNameBackups"].GetBool();
+		}
+
+		// the encrypted key holds IV + master key + auth tag, with the IV
+		// length following the HKDF flag. a truncated, padded or mismatched
+		// value here is structural damage, so reject it now instead of
+		// reporting an incorrect password later and skipping the .bak restore.
+		// cppcryptfsctl --recover replaces the encrypted key with one made from
+		// the master key, so it has to load the damaged value it replaces
+		const size_t expected_key_len = DEFAULT_KEY_LEN
+			+ (m_HKDF ? HKDF_MASTER_IV_LEN : ORIG_MASTER_IV_LEN) + BLOCK_TAG_LEN;
+
+		if (!recover_from_master_key && m_encrypted_key.size() != expected_key_len) {
+			mes = LocUtils::GetStringFromResources(IDS_KEY_MISSING_IN_CONF);
+			throw (-1);
 		}
 
 		
 	} catch (...) {
 		bret = false;
 	}
+
+	// a successful parse only clears the initial "damaged" assumption. a config
+	// that was already classified as unsupported (e.g. another format version)
+	// keeps that classification
+	if (bret && m_readFailure == ReadFailure::Damaged)
+		m_readFailure = ReadFailure::None;
 
 	return bret;
 }
@@ -414,7 +544,199 @@ bool CryptConfig::init_serial(CryptContext *con)
 	return true;
 }
 
-bool CryptConfig::write_updated_config_file(const char *base64key, const char *scryptSalt, int scryptn)
+// copy the current config file to <config>.bak. returns false when the copy
+// couldn't be made. the copy is kept read-only and never hidden so it can
+// always be found when looking for it
+bool CryptConfig::copy_config_to_bak()
+{
+	// runs after a good mount and after the config file was written, so a
+	// failure here must not reach the caller as an exception
+	try {
+
+		if (m_configPath.size() < 1)
+			return false;
+
+		wstring bak_path = bak_file_path(m_configPath);
+
+		DWORD dwAttr = GetFileAttributes(m_configPath.c_str());
+
+		if (dwAttr == INVALID_FILE_ATTRIBUTES)
+			return false;
+
+		// a .bak with the same contents is already in place, nothing to do
+		if (GetFileAttributes(bak_path.c_str()) != INVALID_FILE_ATTRIBUTES
+			&& files_are_identical(m_configPath, bak_path))
+			return true;
+
+		// the copy goes through a temporary file, so an interrupted copy can't
+		// leave a half-written .bak
+		if (!copy_file_to_bak(m_configPath))
+			return false;
+
+		SetFileAttributes(bak_path.c_str(), (dwAttr | FILE_ATTRIBUTE_READONLY) & ~FILE_ATTRIBUTE_HIDDEN);
+
+		return true;
+
+	} catch (...) {
+		return false;
+	}
+}
+
+// copy the current config file to <config>.bak. best-effort -- returns false
+// if the copy couldn't be made. the .bak is kept read-only and never hidden
+// so it can always be found when looking for it.
+// only runs when the EnableConfigBackups switch is on in this fs's config.
+bool CryptConfig::backup_config_file()
+{
+	if (!m_ConfigBackups)
+		return false;
+
+	// after a session-only restore the config in use is the backup itself,
+	// which must not become a .bak of its own copy
+	if (m_sessionOnlyRestore)
+		return false;
+
+	return copy_config_to_bak();
+}
+
+// put a .bak copy of the config file back in place and load it into this
+// object. called when the config file itself can't be read or is damaged. a
+// backup is only used after it has been read, checked and decrypted with
+// password, so a stale or foreign backup can't take the place of a working
+// config. returns false if no usable backup was found.
+bool CryptConfig::restore_config_from_bak(const WCHAR *password, bool reverse, bool read_only, wstring& error_mes, bool after_decrypt_failure)
+{
+	if (!password)
+		return false;
+
+	// only a damaged or semantically invalid config may be replaced. an
+	// unsupported or resource failure must not be downgraded to an older file
+	if (m_readFailure == ReadFailure::Unsupported || m_readFailure == ReadFailure::Resource)
+		return false;
+
+	// try the path read() wanted first (the reverse config when the name was
+	// detected automatically), then the path it actually looked at. the
+	// preferred path only matters when read() could not open either config
+	// file; when a config file did open, its own .bak is the only candidate,
+	// so a leftover backup of the other config name can't be restored instead.
+	// the source of the backup decides the mode: a .bak next to the reverse
+	// config is a reverse config even if the caller asked for reverse and
+	// read() fell back to the forward one
+	struct bak_candidate {
+		wstring config_path;
+		bool reverse;
+	};
+
+	bak_candidate candidates[2];
+
+	int count = 0;
+
+	const bool detected = m_preferredConfigPath.size() > 0;
+
+	if (m_readFailure == ReadFailure::Damaged && m_preferredNotOpened && detected
+		&& m_preferredConfigPath != m_configPath)
+		candidates[count++] = { m_preferredConfigPath, true };
+
+	if (m_configPath.size() > 0)
+		candidates[count++] = { m_configPath, detected ? m_configPath == m_preferredConfigPath : reverse };
+
+	for (int i = 0; i < count; i++) {
+
+		const wstring& config_path = candidates[i].config_path;
+
+		const bool candidate_reverse = candidates[i].reverse;
+
+		wstring bak_path = bak_file_path(config_path);
+
+		if (GetFileAttributes(bak_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+			continue; // there is no backup to restore from
+
+		// verify the backup before it is allowed to replace anything: it has
+		// to parse, pass the semantic checks and decrypt with this password
+		CryptConfig candidate;
+		wstring candidate_mes;
+
+		if (!candidate.read(candidate_mes, bak_path.c_str(), candidate_reverse)) {
+			DbgPrint(L"restore_config_from_bak: %s did not pass validation\n", bak_path.c_str());
+			continue;
+		}
+
+		if (after_decrypt_failure) {
+
+			const bool same_salt = candidate.m_encrypted_key_salt == m_encrypted_key_salt;
+			const bool same_key = candidate.m_encrypted_key == m_encrypted_key;
+
+			if (!same_salt && !same_key) {
+				// a password change writes a new scrypt salt and a new
+				// encrypted key together, so a backup that matches the config
+				// file in neither of the two is an old-password copy and must
+				// not bring the old password back
+				DbgPrint(L"restore_config_from_bak: %s uses different key material, not the damaged twin\n", bak_path.c_str());
+				continue;
+			}
+
+			if (same_salt && same_key && candidate.m_N == m_N && candidate.m_R == m_R && candidate.m_P == m_P) {
+				// the key material and the scrypt parameters are identical, so
+				// the backup can only fail to decrypt the same way the config
+				// file did (e.g. a wrong password) and there is nothing to gain
+				DbgPrint(L"restore_config_from_bak: %s has the same key material as the config file\n", bak_path.c_str());
+				continue;
+			}
+		}
+
+		if (!candidate.check_config(candidate_mes) || !candidate.decrypt_key(password)) {
+			DbgPrint(L"restore_config_from_bak: %s did not pass validation\n", bak_path.c_str());
+			continue;
+		}
+
+		// a read-only mount, and a reverse mount, use the backup for this
+		// session but leave the primary config file alone
+		bool session_only = read_only || candidate_reverse;
+
+		if (!session_only) {
+
+			if (restore_file_from_bak(config_path)) {
+
+				// read-only like create() makes it. a reverse config is never
+				// written back (session_only is set for it), so this is always
+				// a forward config and stays visible like the original
+				SetFileAttributes(config_path.c_str(), FILE_ATTRIBUTE_READONLY);
+			} else {
+				// the primary file can't be written, e.g. read-only media. the
+				// validated backup still lets this session mount
+				DbgPrint(L"restore_config_from_bak: unable to restore %s from %s, using the backup for this session\n", config_path.c_str(), bak_path.c_str());
+				session_only = true;
+			}
+		}
+
+		// load the validated backup into this object, so the caller doesn't
+		// have to read the primary file again; with session_only that file is
+		// still missing or damaged
+		const wstring& load_path = session_only ? bak_path : config_path;
+
+		wstring load_mes;
+
+		if (!read(load_mes, load_path.c_str(), candidate_reverse)) {
+			DbgPrint(L"restore_config_from_bak: unable to load %s\n", load_path.c_str());
+			continue;
+		}
+
+		// read() has cleared the flag, so set it again. with session_only the
+		// config in use is the .bak file, which must not be backed up or
+		// rewritten as if it were the config file
+		m_sessionOnlyRestore = session_only;
+
+		DbgPrint(L"restore_config_from_bak: %s %s\n", session_only ? L"using" : L"restored", load_path.c_str());
+
+		return true;
+	}
+
+	error_mes = LocUtils::GetStringFromResources(IDS_CONFIG_BAK_UNUSABLE);
+
+	return false;
+}
+
+bool CryptConfig::write_updated_config_file(const char *base64key, const char *scryptSalt, int scryptn, bool *old_bak_left)
 {
 	bool bret = true;
 	
@@ -437,6 +759,11 @@ bool CryptConfig::write_updated_config_file(const char *base64key, const char *s
 		}
 
 		if (m_configPath.size() < 1)
+			throw(-1);
+
+		// the config restored for this session is the backup itself, and the
+		// backup must stay as it is, so it is never rewritten in its place
+		if (m_sessionOnlyRestore)
 			throw(-1);
 
 		wstring config_path = m_configPath;
@@ -469,7 +796,7 @@ bool CryptConfig::write_updated_config_file(const char *base64key, const char *s
 
 		File.reset();
 
-		if (len < 0)
+		if (len != static_cast<size_t>(filesize))
 			throw(-1);
 
 		buf[len] = '\0';
@@ -482,7 +809,6 @@ bool CryptConfig::write_updated_config_file(const char *base64key, const char *s
 			if (d.HasMember("ScryptObject")) {
 				rapidjson::Value& scryptobject = d["ScryptObject"];
 				if (scryptobject.HasMember("N")) {
-					rapidjson::Value salt(scryptSalt, d.GetAllocator());
 					scryptobject["N"] = 1LL << scryptn;
 				} else {
 					throw(-1);
@@ -567,7 +893,7 @@ bool CryptConfig::write_updated_config_file(const char *base64key, const char *s
 
 		if (dwAttr & FILE_ATTRIBUTE_READONLY) {
 
-			bool bWasReadOnly = true;
+			bWasReadOnly = true;
 
 			dwAttr &= ~FILE_ATTRIBUTE_READONLY;
 
@@ -597,6 +923,29 @@ bool CryptConfig::write_updated_config_file(const char *base64key, const char *s
 				}
 			}
 		}
+
+		// the config file now holds the new key material, so a .bak made from
+		// the previous contents must not stay: it still unlocks the master key
+		// with the old password. the copy is refreshed here even when
+		// EnableConfigBackups is off, because the switch only decides whether a
+		// backup is made, not whether an old one may keep the old password. a
+		// reverse config is never written by a mount, so this is the only time
+		// its .bak can be brought up to date
+		wstring bak_path = bak_file_path(config_path);
+
+		const bool have_bak = GetFileAttributes(bak_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+
+		if (have_bak || m_ConfigBackups) {
+
+			if (!copy_config_to_bak()) {
+				// the copy couldn't be refreshed, so the old-password copy is
+				// removed instead. one that can't be removed either is reported
+				// to the caller: the password has changed, but the .bak still
+				// opens with the old one
+				if (have_bak && !delete_file_bak(config_path) && old_bak_left)
+					*old_bak_left = true;
+			}
+		}
 	} catch (...) {
 		bret = false;
 	}
@@ -623,26 +972,34 @@ bool CryptConfig::check_config(wstring& mes)
 {
 	mes = L"";
 
+	// join the individual problems with a newline so the message box stays
+	// readable when more than one check fails
+	auto append = [&mes](const wstring& str) {
+		if (!mes.empty())
+			mes += L"\n";
+		mes += str;
+	};
+
 	if (m_Version != 2)
-		mes += LocUtils::GetStringFromResources(IDS_ONLY_VERSION_2_SUPPORT);
+		append(LocUtils::GetStringFromResources(IDS_ONLY_VERSION_2_SUPPORT));
 
 	if (!m_EMENames && !m_PlaintextNames)
-		mes += LocUtils::GetStringFromResources(IDS_EMENAMES_REQUIRED);
-	
+		append(LocUtils::GetStringFromResources(IDS_EMENAMES_REQUIRED));
+
 	if (!m_GCMIV128 && !m_ChaChaPoly1305) 
-		mes += LocUtils::GetStringFromResources(IDS_GCMIV128_NOT_SPECIFIED);
+		append(LocUtils::GetStringFromResources(IDS_GCMIV128_NOT_SPECIFIED));
 
 	if (m_ChaChaPoly1305 && !m_HKDF)
-		mes += LocUtils::GetStringFromResources(IDS_CHACHA_REQUIRES_HKDF);
+		append(LocUtils::GetStringFromResources(IDS_CHACHA_REQUIRES_HKDF));
 
 	if (m_ChaChaPoly1305 && m_AESSIV)
-		mes += LocUtils::GetStringFromResources(IDS_CHACHA_AESSIV_CONFLICT);
+		append(LocUtils::GetStringFromResources(IDS_CHACHA_AESSIV_CONFLICT));
 
 	if (m_ChaChaPoly1305 && m_GCMIV128)
-		mes += LocUtils::GetStringFromResources(IDS_CHACHA_GCMIV128_CONFLICT);
+		append(LocUtils::GetStringFromResources(IDS_CHACHA_GCMIV128_CONFLICT));
 
 	if (m_reverse && !m_AESSIV)
-		mes += LocUtils::GetStringFromResources(IDS_REVERSE_MODE_WITHOUT_AESSIV);
+		append(LocUtils::GetStringFromResources(IDS_REVERSE_MODE_WITHOUT_AESSIV));
 		
 	return mes.size() == 0;
 }
@@ -887,7 +1244,7 @@ bool CryptConfig::encrypt_key(const wchar_t* password, const BYTE* masterkey, st
 }
 
 
-bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_path, const WCHAR *password, bool eme, bool plaintext, bool longfilenames, bool siv, bool chacha, bool reverse, int scryptN, const WCHAR *volume_name, bool disablestreams, int longnamemax, bool deterministicnames, wstring& error_mes)
+bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_path, const WCHAR *password, bool eme, bool plaintext, bool longfilenames, bool siv, bool chacha, bool reverse, int scryptN, const WCHAR *volume_name, bool disablestreams, int longnamemax, bool deterministicnames, bool configbackups, bool dirivbackups, bool longnamebackups, wstring& error_mes)
 {
 
 	if (specified_config_file_path && *specified_config_file_path == '\0')
@@ -895,7 +1252,12 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 
 	m_basedir = path;
 
-	bool bret = true;	
+	bool bret = true;
+
+	// record the per-filesystem backup switches in the config file
+	m_ConfigBackups = configbackups;
+	m_DirIVBackups = dirivbackups;
+	m_LongNameBackups = longnamebackups;
 
 	if (eme)
 		m_EMENames = TRUE;
@@ -947,6 +1309,8 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 			config_path += m_reverse ? REVERSE_CONFIG_NAME : CONFIG_NAME;
 
 		}
+
+		m_configPath = config_path;
 
 		if (m_reverse && !m_AESSIV) {
 			error_mes = LocUtils::GetStringFromResources(IDS_ONLY_AES256SIV_WITH_REVERSE);
@@ -1027,11 +1391,6 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 			throw(-1);
 		}
 
-		if (!fl) {
-			error_mes = LocUtils::GetStringFromResources(IDS_UNABLE_OPEN_WRITE_CONF);
-			throw(-1);
-		}
-
 		fprintf(fl, "{\n");
 
 		wstring prodName, prodVersion, prodCopyright;
@@ -1056,6 +1415,15 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 		fprintf(fl, "\t\"Version\": %d,\n", m_Version);
 		fprintf(fl, "\t\"VolumeName\": \"%s\",\n", volume_name_utf8.c_str());
 		fprintf(fl, "\t\"FsFeatureDisableMask\": \"%s\",\n", fs_feature_disable_mask.c_str());
+		// a diriv exists only in forward mode with non-deterministic encrypted
+		// names, a .name file only with long names, so the switches for them are
+		// stored and acted on only when there is something to back up
+		const bool diriv_backups = m_DirIVBackups && m_DirIV && !m_reverse;
+		const bool longname_backups = m_LongNameBackups && m_LongNames && !m_reverse;
+
+		fprintf(fl, "\t\"EnableConfigBackups\": %s,\n", m_ConfigBackups ? "true" : "false");
+		fprintf(fl, "\t\"EnableDirIVBackups\": %s,\n", diriv_backups ? "true" : "false");
+		fprintf(fl, "\t\"EnableLongNameBackups\": %s,\n", longname_backups ? "true" : "false");
 		fprintf(fl, "\t\"FeatureFlags\": [\n");
 		if (m_EMENames)
 			fprintf(fl, "\t\t\"EMENames\",\n");
@@ -1088,6 +1456,10 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 		}
 		fprintf(fl, "}\n");
 
+		// close before touching the attributes or copying the file, so
+		// nothing is left in the stdio buffer
+		File.reset();
+
 		DWORD attr = GetFileAttributesW(&config_path[0]);
 		if (attr != INVALID_FILE_ATTRIBUTES) {
 			attr |= FILE_ATTRIBUTE_READONLY | (m_reverse && !specified_config_file_path ? FILE_ATTRIBUTE_HIDDEN : 0);
@@ -1098,6 +1470,23 @@ bool CryptConfig::create(const WCHAR *path, const WCHAR *specified_config_file_p
 			if (!create_dir_iv(NULL, &m_basedir[0])) {
 				error_mes = LocUtils::GetStringFromResources(IDS_CANNOT_CREATE_DIRIV);
 				throw(-1);
+			}
+		}
+
+		// leave the first backups behind right away, so the new fs is
+		// protected before it has ever been mounted
+		backup_config_file();
+
+		if (diriv_backups) {
+			wstring diriv_path = m_basedir;
+
+			if (diriv_path.size() > 0 && diriv_path[diriv_path.size() - 1] != '\\')
+				diriv_path.push_back('\\');
+
+			diriv_path += DIR_IV_NAME;
+
+			if (!backup_dir_iv_file(diriv_path)) {
+				DbgPrint(L"create: unable to back up %s\n", diriv_path.c_str());
 			}
 		}
 

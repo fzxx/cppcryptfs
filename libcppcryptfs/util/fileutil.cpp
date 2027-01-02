@@ -138,26 +138,17 @@ adjust_file_offset_up_truncate_zero(LARGE_INTEGER& l, int overhead)
 }
 
 #ifdef _WIN32
-static bool
-read_dir_iv(const TCHAR *path, unsigned char *diriv, FILETIME& LastWriteTime)
-{
 
+// open the diriv file at the given full path and read the IV plus its last write time
+static bool
+read_dir_iv_file(const wstring& path_str, unsigned char *diriv, FILETIME& LastWriteTime)
+{
 	HANDLE hfile = INVALID_HANDLE_VALUE;
 	DWORD nRead = 0;
 
 	bool caught_wstring = false;
 
 	try {
-		wstring path_str;
-
-		path_str.append(path);
-
-		if (path_str[path_str.size() - 1] != '\\') {
-			path_str.push_back('\\');
-		}
-
-		path_str.append(DIR_IV_NAME);
-
 		hfile = ::CreateFile(&path_str[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
 
 		if (hfile == INVALID_HANDLE_VALUE) {
@@ -172,31 +163,589 @@ read_dir_iv(const TCHAR *path, unsigned char *diriv, FILETIME& LastWriteTime)
 
 		if (!::GetFileTime(hfile, NULL, NULL, &LastWriteTime)) {
 			auto lasterr = ::GetLastError();
-			throw(L"\terror getting filetime of diriv file " + path_str + L" lasterr = " + to_wstring(lasterr));			
+			throw(L"\terror getting filetime of diriv file " + path_str + L" lasterr = " + to_wstring(lasterr));
 		}
 	} catch (const wstring& mes) {
 		DbgPrint(L"\tget_diriv: %s\n", mes.c_str());
 		nRead = 0;
 		caught_wstring = true;
 	} catch (...) {
-		nRead = 0;		
+		nRead = 0;
 	}
 
 	if (hfile != INVALID_HANDLE_VALUE)
 		::CloseHandle(hfile);
 
 	if (!caught_wstring && nRead != DIR_IV_LEN) {
-		DbgPrint(L"\tget_diriv read incorrect number of bytes from %s, read %u bytes instead of %u\n", path, nRead, DIR_IV_LEN);
+		DbgPrint(L"\tget_diriv read incorrect number of bytes from %s, read %u bytes instead of %u\n", path_str.c_str(), nRead, DIR_IV_LEN);
 	}
 
 	return nRead == DIR_IV_LEN;
 }
 
+// crc32 of a diriv. a diriv backup stores it after the IV, so a backup can be
+// checked before it is used and told apart from a diriv that was damaged in
+// place
+static DWORD
+diriv_crc32(const unsigned char *diriv)
+{
+	DWORD crc = 0xFFFFFFFFu;
+
+	for (int i = 0; i < DIR_IV_LEN; i++) {
+		crc ^= diriv[i];
+		for (int bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+	}
+
+	return ~crc;
+}
+
+// read a diriv backup at the given full path. the backup holds the IV followed
+// by the crc32 of the IV; a backup written before the crc was added is just
+// the 16 byte IV, which is accepted as it is.
+// returns false when the file is missing, has another length or the crc does
+// not match, i.e. when nothing in it can be trusted
+static bool
+read_dir_iv_backup_file(const wstring& path_str, unsigned char *diriv, FILETIME& LastWriteTime)
+{
+	// no backup next to the diriv is the normal case, so it isn't logged
+	HANDLE hfile = ::CreateFile(path_str.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (hfile == INVALID_HANDLE_VALUE) {
+		DWORD lasterr = ::GetLastError();
+		if (lasterr != ERROR_FILE_NOT_FOUND && lasterr != ERROR_PATH_NOT_FOUND)
+			DbgPrint(L"\tget_diriv: unable to open diriv backup file %s lasterr = %u\n", path_str.c_str(), lasterr);
+		return false;
+	}
+
+	// one byte more than a backup holds, so a file that is too long is seen
+	unsigned char buf[DIR_IV_BAK_LEN + 1];
+	DWORD nRead = 0;
+	FILETIME file_time{};
+
+	BOOL ok = ::ReadFile(hfile, buf, sizeof(buf), &nRead, NULL);
+
+	if (ok && !::GetFileTime(hfile, NULL, NULL, &file_time))
+		ok = FALSE;
+
+	DWORD lasterr = ok ? 0 : ::GetLastError();
+
+	::CloseHandle(hfile);
+
+	if (!ok) {
+		DbgPrint(L"\tget_diriv: unable to read diriv backup file %s lasterr = %u\n", path_str.c_str(), lasterr);
+		return false;
+	}
+
+	LastWriteTime = file_time;
+
+	if (nRead != DIR_IV_LEN && nRead != static_cast<DWORD>(DIR_IV_BAK_LEN)) {
+		DbgPrint(L"\tget_diriv: backup %s has an invalid length of %u bytes\n", path_str.c_str(), nRead);
+		return false;
+	}
+
+	if (nRead == static_cast<DWORD>(DIR_IV_BAK_LEN)) {
+
+		DWORD crc = 0;
+
+		memcpy(&crc, buf + DIR_IV_LEN, sizeof(crc));
+
+		if (crc != diriv_crc32(buf)) {
+			DbgPrint(L"\tget_diriv: crc mismatch in %s\n", path_str.c_str());
+			return false;
+		}
+	}
+
+	memcpy(diriv, buf, DIR_IV_LEN);
+
+	return true;
+}
+
+// copy src over dst through a temporary file so an interrupted copy can't
+// leave a half-written dst behind. a read-only dst can be replaced.
+bool
+copy_file_atomic(const wstring& src, const wstring& dst)
+{
+	// the temp name carries the process and thread id, so two threads or two
+	// programs restoring the same file at once can't interleave their copies
+	// into one temp file
+	wstring tmp_str = dst + L".tmp" + to_wstring(GetCurrentProcessId()) + L"_" + to_wstring(GetCurrentThreadId());
+
+	DWORD tmp_attr = GetFileAttributes(tmp_str.c_str());
+
+	if (tmp_attr != INVALID_FILE_ATTRIBUTES) {
+		SetFileAttributes(tmp_str.c_str(), tmp_attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+	}
+
+	DWORD dst_attr = GetFileAttributes(dst.c_str());
+
+	bool had_dst = dst_attr != INVALID_FILE_ATTRIBUTES;
+
+	if (had_dst && (dst_attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN))) {
+		SetFileAttributes(dst.c_str(), dst_attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+	}
+
+	if (!CopyFile(&src[0], &tmp_str[0], FALSE)) {
+		DbgPrint(L"\tcopy_file_atomic: unable to copy %s to %s, lasterr = %u\n", src.c_str(), tmp_str.c_str(), GetLastError());
+		DeleteFile(tmp_str.c_str());
+		if (had_dst)
+			SetFileAttributes(dst.c_str(), dst_attr);
+		return false;
+	}
+
+	// CopyFile copies the source attributes, and the source may be read-only
+	SetFileAttributes(tmp_str.c_str(), FILE_ATTRIBUTE_NORMAL);
+
+	if (!MoveFileEx(&tmp_str[0], &dst[0], MOVEFILE_REPLACE_EXISTING)) {
+		DbgPrint(L"\tcopy_file_atomic: unable to replace %s, lasterr = %u\n", dst.c_str(), GetLastError());
+		DeleteFile(tmp_str.c_str());
+		if (had_dst)
+			SetFileAttributes(dst.c_str(), dst_attr);
+		return false;
+	}
+
+	return true;
+}
+
+// true when both files exist and have the same contents
+bool
+files_are_identical(const wstring& path1, const wstring& path2)
+{
+	HANDLE h1 = ::CreateFile(path1.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (h1 == INVALID_HANDLE_VALUE)
+		return false;
+
+	HANDLE h2 = ::CreateFile(path2.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (h2 == INVALID_HANDLE_VALUE) {
+		::CloseHandle(h1);
+		return false;
+	}
+
+	bool identical = true;
+
+	BYTE buf1[4096];
+	BYTE buf2[4096];
+
+	for (;;) {
+		DWORD n1 = 0;
+		DWORD n2 = 0;
+		BOOL ok1 = ::ReadFile(h1, buf1, sizeof(buf1), &n1, NULL);
+		BOOL ok2 = ::ReadFile(h2, buf2, sizeof(buf2), &n2, NULL);
+		if (!ok1 || !ok2 || n1 != n2) {
+			identical = false;
+			break;
+		}
+		if (n1 == 0)
+			break;
+		if (memcmp(buf1, buf2, n1) != 0) {
+			identical = false;
+			break;
+		}
+	}
+
+	::CloseHandle(h1);
+	::CloseHandle(h2);
+
+	return identical;
+}
+
+// the .bak copy kept next to the file it protects: <path>.bak
+wstring
+bak_file_path(const wstring& path)
+{
+	wstring bak_str = path;
+
+	bak_str += L".bak";
+
+	return bak_str;
+}
+
+// copy a file to its .bak copy. returns false when the copy couldn't be made.
+bool
+copy_file_to_bak(const wstring& path)
+{
+	wstring bak_str = bak_file_path(path);
+
+	if (!copy_file_atomic(path, bak_str)) {
+		DbgPrint(L"\tcopy_file_to_bak: unable to back up %s to %s\n", path.c_str(), bak_str.c_str());
+		return false;
+	}
+
+	return true;
+}
+
+// copy the .bak copy of a file back over the file. returns false when the copy
+// couldn't be made.
+bool
+restore_file_from_bak(const wstring& path)
+{
+	wstring bak_str = bak_file_path(path);
+
+	if (!copy_file_atomic(bak_str, path)) {
+		DbgPrint(L"\trestore_file_from_bak: unable to restore %s from %s\n", path.c_str(), bak_str.c_str());
+		return false;
+	}
+
+	DbgPrint(L"\trestore_file_from_bak: restored %s from %s\n", path.c_str(), bak_str.c_str());
+
+	return true;
+}
+
+// delete the .bak copy of a file. the attributes that keep a backup from being
+// deleted are cleared first. returns false when a backup exists and couldn't be
+// deleted.
+bool
+delete_file_bak(const wstring& path)
+{
+	wstring bak_str = bak_file_path(path);
+
+	DWORD attr = GetFileAttributes(bak_str.c_str());
+
+	if (attr == INVALID_FILE_ATTRIBUTES)
+		return true;
+
+	if (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN))
+		SetFileAttributes(bak_str.c_str(), attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+
+	if (!DeleteFile(bak_str.c_str())) {
+		DbgPrint(L"\tdelete_file_bak: unable to delete %s\n", bak_str.c_str());
+		return false;
+	}
+
+	return true;
+}
+
+// write data to dst through a temporary file so an interrupted write can't
+// leave a half-written dst behind. a read-only dst can be replaced.
+// write_time, when given, becomes the write time of the new file.
+static bool
+write_file_atomic(const wstring& dst, const void *data, DWORD len, const FILETIME *write_time)
+{
+	// the temp name carries the process and thread id, so two threads or two
+	// programs writing the same file at once can't interleave their writes
+	// into one temp file
+	wstring tmp_str = dst + L".tmp" + to_wstring(GetCurrentProcessId()) + L"_" + to_wstring(GetCurrentThreadId());
+
+	DWORD tmp_attr = GetFileAttributes(tmp_str.c_str());
+
+	if (tmp_attr != INVALID_FILE_ATTRIBUTES) {
+		SetFileAttributes(tmp_str.c_str(), tmp_attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+	}
+
+	DWORD dst_attr = GetFileAttributes(dst.c_str());
+
+	bool had_dst = dst_attr != INVALID_FILE_ATTRIBUTES;
+
+	if (had_dst && (dst_attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN))) {
+		SetFileAttributes(dst.c_str(), dst_attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+	}
+
+	bool ok = false;
+
+	HANDLE hfile = ::CreateFile(tmp_str.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+
+	if (hfile != INVALID_HANDLE_VALUE) {
+
+		DWORD nWritten = 0;
+
+		ok = ::WriteFile(hfile, data, len, &nWritten, NULL) && nWritten == len;
+
+		if (ok && write_time)
+			ok = ::SetFileTime(hfile, NULL, NULL, write_time) != FALSE;
+
+		::CloseHandle(hfile);
+	}
+
+	if (ok && !MoveFileEx(tmp_str.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		DbgPrint(L"\twrite_file_atomic: unable to replace %s, lasterr = %u\n", dst.c_str(), GetLastError());
+		ok = false;
+	}
+
+	if (!ok) {
+		DeleteFile(tmp_str.c_str());
+		if (had_dst)
+			SetFileAttributes(dst.c_str(), dst_attr);
+	}
+
+	return ok;
+}
+
+// write a diriv .bak that holds the given IV followed by its crc32. an IV that
+// has already been read and checked is passed in, so the diriv file isn't read
+// again just to make the copy.
+static bool
+write_dir_iv_backup(const wstring& diriv_path, const unsigned char *iv)
+{
+	unsigned char buf[DIR_IV_BAK_LEN];
+
+	memcpy(buf, iv, DIR_IV_LEN);
+
+	DWORD crc = diriv_crc32(iv);
+
+	memcpy(buf + DIR_IV_LEN, &crc, sizeof(crc));
+
+	wstring bak_str = bak_file_path(diriv_path);
+
+	if (!write_file_atomic(bak_str, buf, sizeof(buf), nullptr))
+		return false;
+
+	DWORD attr = GetFileAttributes(bak_str.c_str());
+
+	if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_READONLY)) {
+		SetFileAttributes(bak_str.c_str(), attr | FILE_ATTRIBUTE_READONLY);
+	}
+
+	return true;
+}
+
+// keep a .bak next to a diriv file. the copy is atomic, holds the IV followed
+// by its crc32, and is left read-only like the diriv, so neither of the two
+// gets modified by mistake.
+bool
+backup_dir_iv_file(const wstring& diriv_path)
+{
+	unsigned char iv[DIR_IV_LEN];
+	FILETIME LastWriteTime{};
+
+	if (!read_dir_iv_file(diriv_path, iv, LastWriteTime))
+		return false;
+
+	return write_dir_iv_backup(diriv_path, iv);
+}
+
+// the diriv file is normally read-only, so it gets replaced through a
+// temporary file. only the IV is written back, the crc32 in the backup is not
+// part of the diriv file. the backup's last write time is kept, so the diriv
+// cache stays consistent with the restored file.
+// the IV was already read and checked by the caller, so the backup file isn't
+// read again here
+static void
+write_dir_iv_file(const wstring& path_str, const unsigned char *diriv, const FILETIME& write_time)
+{
+	if (!write_file_atomic(path_str, diriv, DIR_IV_LEN, &write_time)) {
+		DbgPrint(L"\tget_diriv: unable to restore %s\n", path_str.c_str());
+		return;
+	}
+
+	// make it read-only like create_dir_iv() does
+	DWORD attr = GetFileAttributes(path_str.c_str());
+
+	if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_READONLY)) {
+		SetFileAttributes(path_str.c_str(), attr | FILE_ATTRIBUTE_READONLY);
+	}
+
+	DbgPrint(L"\tget_diriv: restored %s\n", path_str.c_str());
+}
+
+// called after a healthy diriv read. makes sure a .bak copy exists next to
+// the diriv file, so a future read can recover from it if the original is
+// ever lost or damaged. only runs when the diriv cache misses, i.e. the
+// first time a directory is entered after mounting.
+// skipped when the EnableDirIVBackups switch is off in the fs's config and
+// when the fs is mounted read-only.
+// bak and have_bak describe the backup read_dir_iv() has already read, so it
+// isn't read again here. diriv_matches and bak_matches are how many names of
+// the directory decrypt with each of the two IVs
+static void
+check_dir_iv_backup(CryptContext *con, const wstring& diriv_path, const unsigned char *diriv,
+	const unsigned char *bak, bool have_bak, int diriv_matches, int bak_matches)
+{
+	// without a context there is no way to tell whether the fs wants backups
+	if (!con || !con->GetConfig()->m_DirIVBackups || con->m_read_only)
+		return;
+
+	wstring bak_str = bak_file_path(diriv_path);
+
+	if (have_bak) {
+
+		// a current backup is already in place, nothing to do
+		if (!memcmp(bak, diriv, DIR_IV_LEN))
+			return;
+
+		// the diriv in place decrypts more of the directory's names than the
+		// backup does, so the diriv is the current one and the .bak is an old
+		// copy left from before the directory was replaced. it is brought up
+		// to date, otherwise a later loss of the diriv would hand the stale
+		// IV back for the names that are there now. equal counts (e.g. both
+		// zero in an empty directory) prove nothing and leave it alone
+		if (diriv_matches > bak_matches) {
+			if (!write_dir_iv_backup(diriv_path, diriv)) {
+				DbgPrint(L"\tget_diriv: unable to refresh %s from %s\n", bak_str.c_str(), diriv_path.c_str());
+			} else {
+				DbgPrint(L"\tget_diriv: refreshed %s from %s\n", bak_str.c_str(), diriv_path.c_str());
+			}
+			return;
+		}
+
+		DbgPrint(L"\tget_diriv: %s differs from %s, keeping the backup\n", diriv_path.c_str(), bak_str.c_str());
+		return;
+	}
+
+	// no usable backup yet, so make the first copy
+	if (!write_dir_iv_backup(diriv_path, diriv)) {
+		DbgPrint(L"\tget_diriv: unable to back up %s to %s\n", diriv_path.c_str(), bak_str.c_str());
+	} else {
+		DbgPrint(L"\tget_diriv: backed up %s to %s\n", diriv_path.c_str(), bak_str.c_str());
+	}
+}
+
+// how many entries of the directory decrypt to a valid name under this IV.
+// a diriv that differs from its backup is either the one the volume is using
+// or a damaged copy, and the names in the directory tell the two apart: the
+// IV that belongs to the directory decrypts every entry, while a wrong one
+// only produces an occasional accidental hit, so the counts are compared
+// instead of stopping at the first hit
+static int
+dir_iv_match_count(CryptContext *con, const wstring& dir_path, const unsigned char *dir_iv)
+{
+	if (!con || !con->GetConfig()->m_EMENames || con->GetConfig()->m_PlaintextNames)
+		return 0;
+
+	wstring dir_prefix = dir_path;
+
+	if (dir_prefix.size() < 1 || dir_prefix[dir_prefix.size() - 1] != '\\')
+		dir_prefix.push_back('\\');
+
+	wstring find_spec = dir_prefix;
+
+	find_spec.push_back('*');
+
+	WIN32_FIND_DATAW fdata;
+
+	HANDLE hfind = ::FindFirstFile(find_spec.c_str(), &fdata);
+
+	if (hfind == INVALID_HANDLE_VALUE)
+		return 0;
+
+	int matched = 0;
+
+	wstring storage;
+
+	do {
+		if (!wcscmp(fdata.cFileName, L".") || !wcscmp(fdata.cFileName, L".."))
+			continue;
+
+		// a long name is stored in a .name file next to it. that sidecar is
+		// metadata, not an entry, so it is skipped here; the long name entry
+		// itself is counted like every other name, decrypt_filename() reads
+		// its .name file (or its .bak) already
+		if (is_long_name_file(fdata.cFileName) || is_long_name_backup_file(fdata.cFileName))
+			continue;
+
+		if (decrypt_filename(con, dir_iv, dir_prefix.c_str(), fdata.cFileName, storage))
+			matched++;
+
+	} while (::FindNextFile(hfind, &fdata));
+
+	::FindClose(hfind);
+
+	return matched;
+}
+
+// take the IV from the .bak copy for this read and put the diriv file back in
+// place. a read-only mount uses the backup for this session alone and leaves
+// the diriv file as it is
+static void
+use_dir_iv_backup(CryptContext *con, const wstring& diriv_path, const unsigned char *bak,
+	const FILETIME& bak_time, unsigned char *diriv, FILETIME& LastWriteTime, bool *restored)
+{
+	if (!con || !con->m_read_only)
+		write_dir_iv_file(diriv_path, bak, bak_time);
+
+	memcpy(diriv, bak, DIR_IV_LEN);
+	LastWriteTime = bak_time;
+
+	if (restored)
+		*restored = true;
+}
+
+static bool
+read_dir_iv(CryptContext *con, const TCHAR *path, unsigned char *diriv, FILETIME& LastWriteTime, bool *restored)
+{
+	wstring path_str;
+
+	path_str.append(path);
+
+	if (path_str[path_str.size() - 1] != '\\') {
+		path_str.push_back('\\');
+	}
+
+	wstring diriv_path = path_str + DIR_IV_NAME;
+
+	wstring bak_str = bak_file_path(diriv_path);
+
+	unsigned char primary[DIR_IV_LEN];
+
+	FILETIME primary_time{};
+
+	if (read_dir_iv_file(diriv_path, primary, primary_time)) {
+
+		unsigned char bak[DIR_IV_LEN]{};
+
+		FILETIME bak_time{};
+
+		// an existing backup is looked at even when EnableDirIVBackups is off:
+		// that switch only controls making new backups
+		const bool have_bak = con && read_dir_iv_backup_file(bak_str, bak, bak_time);
+
+		int diriv_matches = 0;
+		int bak_matches = 0;
+
+		// a diriv that still reads as 16 bytes can have been damaged in place,
+		// but a backup that differs from it can just as well be an old copy: a
+		// replaced directory whose new diriv arrived before the new backup
+		// would be given the old IV back this way, and the current names would
+		// become unreadable. the crc only says the backup was written intact,
+		// not that it belongs to this directory, so the entries in the
+		// directory decide: the backup replaces the diriv in place only when it
+		// decrypts more of their names than the diriv in place does, and the
+		// backup is refreshed when the diriv in place wins
+		if (have_bak && memcmp(bak, primary, DIR_IV_LEN) != 0) {
+
+			diriv_matches = dir_iv_match_count(con, path_str, primary);
+			bak_matches = dir_iv_match_count(con, path_str, bak);
+
+			if (bak_matches > diriv_matches) {
+
+				DbgPrint(L"\tget_diriv: %s differs from the backup, using the backup\n", diriv_path.c_str());
+
+				use_dir_iv_backup(con, diriv_path, bak, bak_time, diriv, LastWriteTime, restored);
+				return true;
+			}
+		}
+
+		check_dir_iv_backup(con, diriv_path, primary, bak, have_bak, diriv_matches, bak_matches);
+		memcpy(diriv, primary, DIR_IV_LEN);
+		LastWriteTime = primary_time;
+		return true;
+	}
+
+	// the diriv file is missing or damaged, fall back to the .bak copy next
+	// to it and put the original back in place. this is a recovery, so the
+	// EnableDirIVBackups switch does not apply: an existing .bak is used even
+	// if backups were turned off after it was made
+	unsigned char bak[DIR_IV_LEN];
+
+	FILETIME bak_time{};
+
+	if (read_dir_iv_backup_file(bak_str, bak, bak_time)) {
+		use_dir_iv_backup(con, diriv_path, bak, bak_time, diriv, LastWriteTime, restored);
+		return true;
+	}
+
+	return false;
+}
+
 #endif // _WIN32
 
 bool
-get_dir_iv(CryptContext *con, const WCHAR *path, unsigned char *diriv)
+get_dir_iv(CryptContext *con, const WCHAR *path, unsigned char *diriv, bool *restored)
 {
+
+	if (restored)
+		*restored = false;
 
 	if (con && !con->GetConfig()->DirIV()) {
 		memset(diriv, 0, DIR_IV_LEN);
@@ -211,13 +760,15 @@ get_dir_iv(CryptContext *con, const WCHAR *path, unsigned char *diriv)
 			throw(wstring(L"\tcalled for reverse fs"));
 		}
 
-		if (!con->m_dir_iv_cache.lookup(path, diriv)) {
-			FILETIME LastWritten;
-			if (!read_dir_iv(path, diriv, LastWritten))
-				throw(wstring(L"read_dir_iv failed for") + path);
-			if (!con->m_dir_iv_cache.store(path, diriv, LastWritten)) {
-				throw(wstring(L"store_diriv failed for ") + path);
-			}
+		if (con->m_dir_iv_cache.lookup(path, diriv)) {
+			return true;
+		}
+
+		FILETIME LastWritten;
+		if (!read_dir_iv(con, path, diriv, LastWritten, restored))
+			throw(wstring(L"read_dir_iv failed for") + path);
+		if (!con->m_dir_iv_cache.store(path, diriv, LastWritten)) {
+			throw(wstring(L"store_diriv failed for ") + path);
 		}
 	} catch (const wstring& mes) {
 		DbgPrint(L"\tget_diriv %s\n", mes.c_str());
@@ -236,7 +787,9 @@ convert_fdata(CryptContext *con, BOOL isRoot, const BYTE *dir_iv, const WCHAR *p
 	if (!wcscmp(fdata.cFileName, L".") || !wcscmp(fdata.cFileName, L".."))
 		return true;
 
-	bool isReverseConfig = isRoot && con->GetConfig()->m_reverse && !wcscmp(fdata.cFileName, REVERSE_CONFIG_NAME);
+	// the reverse config the volume was read from is shown as gocryptfs.conf,
+	// whether that is the plain name or the .bak copy standing in for it
+	bool isReverseConfig = isRoot && is_reverse_config_filename(con, fdata.cFileName);
 
 	long long size = ((long long)fdata.nFileSizeHigh << 32) | fdata.nFileSizeLow;
 
@@ -295,12 +848,20 @@ static bool is_interesting_name(BOOL isRoot, const WIN32_FIND_DATAW& fdata, Cryp
 	bool reverse = con->GetConfig()->m_reverse;
 	bool plaintext = con->GetConfig()->m_PlaintextNames;
 	bool isconfig = !lstrcmpi(fdata.cFileName, CONFIG_NAME);
-	
+	bool isdirivbak = !lstrcmpi(fdata.cFileName, DIR_IV_NAME_BAK);
+
 	if (isRoot && (!wcscmp(fdata.cFileName, L".") || !wcscmp(fdata.cFileName, L".."))) {
 		return false;
-	} else if ((!reverse && isRoot && isconfig) || (!reverse && !plaintext && !lstrcmpi(fdata.cFileName, DIR_IV_NAME))) {
+	} else if (isRoot && is_config_file_name(con, fdata.cFileName)
+		&& !(reverse && is_reverse_config_filename(con, fdata.cFileName))) {
+		// the config file and its backups are not files of the volume. in
+		// reverse mode the one the volume was read from is shown as
+		// gocryptfs.conf, whether that is the file or the .bak standing in
+		// for it during a session-only restore
 		return false;
-	} else if (!plaintext && !reverse && is_long_name_file(fdata.cFileName)) {
+	} else if (!reverse && !plaintext && (!lstrcmpi(fdata.cFileName, DIR_IV_NAME) || isdirivbak)) {
+		return false;
+	} else if (!plaintext && !reverse && (is_long_name_file(fdata.cFileName) || is_long_name_backup_file(fdata.cFileName))) {
 		return false;
 	} else if (isRoot && reverse && plaintext && isconfig) {
 		return false;
@@ -688,6 +1249,16 @@ create_dir_iv(CryptContext *con, LPCWSTR path)
 			SetFileAttributes(&path_str[0], attr);
 		}
 
+		// keep a .bak copy, so a newly created diriv can be recovered too
+		if (con && con->GetConfig()->m_DirIVBackups && !con->m_read_only) {
+			if (!backup_dir_iv_file(path_str)) {
+				DbgPrint(L"\tcreate_dir_iv: unable to back up %s\n", path_str.c_str());
+				// a .bak left from an earlier diriv must not survive a failed
+				// refresh: a later read would prefer it over the new diriv
+				delete_file_bak(path_str);
+			}
+		}
+
 	} catch (int err) {
 		error = (DWORD)err;
 	} catch (...) {
@@ -853,6 +1424,14 @@ delete_directory(CryptContext *con, LPCWSTR path)
 					throw((int)GetLastError());
 				}
 			}
+
+			name_file += L".bak";
+
+			if (PathFileExists(&name_file[0])) {
+				if (!DeleteFile(&name_file[0])) {
+					throw((int)GetLastError());
+				}
+			}
 		}
 
 	} catch (int err) {
@@ -879,12 +1458,14 @@ bool delete_file(const CryptContext *con, const WCHAR *filename, bool cleanup_lo
 
 		path += LONGNAME_SUFFIX_W;
 
-		if (PathFileExists(&path[0])) {
-			if (DeleteFile(&path[0]))
-				return true;
-			else
-				return false;
-		}
+		if (PathFileExists(&path[0]) && !DeleteFile(&path[0]))
+			return false;
+
+		// the backup copy of the .name file goes too
+		path += L".bak";
+
+		if (PathFileExists(&path[0]) && !DeleteFile(&path[0]))
+			return false;
 
 		return true;
 	} else {

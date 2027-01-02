@@ -70,7 +70,6 @@ public:
 	afx_msg void OnClickedSelect();
 	afx_msg void OnClickedCreate();
 	virtual BOOL OnInitDialog();
-	afx_msg void OnLbnSelchangeFilenameEncryption();
 	afx_msg void OnCbnSelchangePath();
 	CSecureEdit m_password;
 	CSecureEdit m_password2;
@@ -80,4 +79,9 @@ public:
 	afx_msg void OnClickedLongFileNames();
 	afx_msg void OnClickedDeterministicNames();
 	afx_msg void OnSelchangeScryptn();
+
+	// gray out the diriv and longname backups checkboxes when this fs won't
+	// have the matching files (reverse mode, unencrypted filenames,
+	// deterministic names for diriv, long file names unchecked for .name)
+	void UpdateBackupsEnabled();
 };

@@ -45,12 +45,18 @@ THE SOFTWARE.
 #define LONGNAME_PREFIX_A "gocryptfs.longname."
 #define LONGNAME_SUFFIX_A ".name"
 
+#define LONGNAME_BACKUP_SUFFIX_W L".name.bak"
+
 #define LONGNAME_PREFIX_LEN 19
 #define LONGNAME_SUFFIX_LEN 5
+#define LONGNAME_BACKUP_SUFFIX_LEN 9
 
 bool is_long_name(const WCHAR *filename);
 
 bool is_long_name_file(const WCHAR *filename);
+
+// gocryptfs.longname.<hash>.name.bak, the backup copy of a .name file
+bool is_long_name_backup_file(const WCHAR *filename);
 
 bool // used for reverse mode
 derive_path_iv(CryptContext *con, const WCHAR *path, unsigned char *iv, const char *type);
@@ -70,7 +76,7 @@ encrypt_filename(const CryptContext *con, const unsigned char *dir_iv, const WCH
 const WCHAR * // get encrypted path
 encrypt_path(CryptContext *con, const WCHAR *path, wstring& storage, string *actual_encrypted = NULL);
 
-bool write_encrypted_long_name(const WCHAR *filePath, const string& enc_data);
+bool write_encrypted_long_name(CryptContext *con, const WCHAR *filePath, const string& enc_data);
 
 bool
 derive_path_iv(CryptContext *con, const WCHAR *path, unsigned char *iv, const char *type);
@@ -93,6 +99,17 @@ rt_is_name_file(CryptContext *con, LPCWSTR FileName);
 
 bool
 rt_is_virtual_file(CryptContext *con, LPCWSTR FileName);
+
+// true when filename is the reverse config file the volume was read from, i.e.
+// the file the mounted volume shows as gocryptfs.conf
+bool
+is_reverse_config_filename(CryptContext *con, LPCWSTR filename);
+
+// true when filename, in the base directory, is the config file of the volume
+// or one of its copies: the file itself, its automatic .bak backup and the
+// --recover rollback copy. covers a config path given explicitly as well
+bool
+is_config_file_name(CryptContext *con, LPCWSTR filename);
 
 bool
 get_file_directory(LPCWSTR filepath, wstring& dirpath);

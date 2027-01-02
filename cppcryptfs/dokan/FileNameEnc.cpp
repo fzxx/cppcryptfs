@@ -103,8 +103,10 @@ const WCHAR *FileNameEnc::Convert()
 		try {
 			if (m_con->GetConfig()->m_reverse) {
 				if (rt_is_config_file(m_con, m_plain_path.c_str())) {
-					m_enc_path = m_con->GetConfig()->m_basedir + L"\\";
-					m_enc_path += REVERSE_CONFIG_NAME;
+					// the config the volume was read from. that is the .bak copy
+					// while a config restored for this session stands in for the
+					// primary, and an explicit config path is elsewhere
+					m_enc_path = m_con->GetConfig()->m_configPath;
 				} else if (rt_is_virtual_file(m_con, m_plain_path.c_str())) {
 					wstring dirpath;
 					if (!get_file_directory(m_plain_path.c_str(), dirpath))

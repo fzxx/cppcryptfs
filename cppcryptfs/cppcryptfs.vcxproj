@@ -332,7 +332,6 @@
     </PreBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClInclude Include="res\zh-CN\resource.h" />
     <ClInclude Include="ui\CryptSetting.h" />
     <ClInclude Include="ui\CryptSettings.h" />
     <ClInclude Include="ui\locutils.h" />

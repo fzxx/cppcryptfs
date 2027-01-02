@@ -63,6 +63,23 @@ THE SOFTWARE.
 
 #define DIR_IV_NAME (L"gocryptfs.diriv")
 
+// the config backup of a config file is its path plus this suffix (see
+// bak_file_path()), the diriv backup its name plus the same suffix
+#define DIR_IV_NAME_BAK (L"gocryptfs.diriv.bak")
+
+// cppcryptfsctl --recover keeps the config file from before the recovery in a
+// file of its own: the config path plus this suffix. it is separate from the
+// .bak above so the automatic config backup can be refreshed by a mount
+// without ever overwriting the only copy the user can fall back on until the
+// recovery has been tested
+#define CONFIG_RECOVER_BAK_SUFFIX (L".recover.bak")
+
+// a diriv backup holds the IV followed by the crc32 of the IV, so a backup
+// can be checked before it is used
+#define DIR_IV_CRC_LEN 4
+
+#define DIR_IV_BAK_LEN (DIR_IV_LEN + DIR_IV_CRC_LEN)
+
 #define MAX_FILENAME_LEN 255
 #define MAX_LONGNAMEMAX MAX_FILENAME_LEN
 #define MIN_LONGNAMEMAX 62

@@ -81,7 +81,7 @@ void CCreatePropertyPage::DoDataExchange(CDataExchange* pDX)
 BEGIN_MESSAGE_MAP(CCreatePropertyPage, CPropertyPage)
 	ON_BN_CLICKED(IDC_SELECT, &CCreatePropertyPage::OnClickedSelect)
 	ON_BN_CLICKED(IDC_CREATE, &CCreatePropertyPage::OnClickedCreate)
-	ON_LBN_SELCHANGE(IDC_FILENAME_ENCRYPTION, &CCreatePropertyPage::OnLbnSelchangeFilenameEncryption)
+	ON_CBN_SELCHANGE(IDC_FILENAME_ENCRYPTION, &CCreatePropertyPage::UpdateBackupsEnabled)
 	ON_CBN_SELCHANGE(IDC_PATH, &CCreatePropertyPage::OnCbnSelchangePath)
 	ON_BN_CLICKED(IDC_REVERSE, &CCreatePropertyPage::OnClickedReverse)
 	ON_BN_CLICKED(IDC_SELECT_CONFIG_PATH, &CCreatePropertyPage::OnClickedSelectConfigPath)
@@ -192,6 +192,9 @@ void CCreatePropertyPage::CreateCryptfs()
 	bool reverse = false;
 	bool disablestreams = false;
 	bool deterministicnames = false;
+	bool configbackups = false;
+	bool dirivbackups = false;
+	bool longnamebackups = false;
 
 	CComboBox *pBox = (CComboBox *)GetDlgItem(IDC_FILENAME_ENCRYPTION);
 
@@ -222,6 +225,17 @@ void CCreatePropertyPage::CreateCryptfs()
 
 	reverse = IsDlgButtonChecked(IDC_REVERSE) != 0;
 
+	// creation-time defaults only: they are written into the new config file
+	// and remembered in the registry. once a fs exists, its own config file
+	// decides whether backups are made, and recovery ignores the switches
+	configbackups = IsDlgButtonChecked(IDC_CONFIG_BACKUPS) != 0;
+
+	// UpdateBackupsEnabled() disables the box when this fs has no diriv files
+	dirivbackups = IsDlgButtonChecked(IDC_DIRIV_BACKUPS) != 0;
+
+	// UpdateBackupsEnabled() disables the box when this fs has no long name files
+	longnamebackups = IsDlgButtonChecked(IDC_LONGNAME_BACKUPS) != 0;
+
 	pBox = (CComboBox *)GetDlgItem(IDC_DATA_ENCRYPTION);
 
 	nsel = pBox->GetCurSel();
@@ -229,11 +243,11 @@ void CCreatePropertyPage::CreateCryptfs()
 	CString cdataenc;
 
 	if (nsel >= 0 && nsel < NUM_DATA_ENC_TYPES)
-		cfenc = data_encryption_types[nsel];
+		cdataenc = data_encryption_types[nsel];
 
-	if (cfenc == L"AES256-SIV")
+	if (cdataenc == L"AES256-SIV")
 		siv = true;
-	else if (cfenc == L"XChaCha20-Poly1305")
+	else if (cdataenc == L"XChaCha20-Poly1305")
 		chacha = true;
 
 	CString volume_name;
@@ -250,7 +264,7 @@ void CCreatePropertyPage::CreateCryptfs()
 	const int scryptN = stoi((LPCTSTR)sel);	
 
 	theApp.DoWaitCursor(1);
-	bool bResult = config.create(cpath, config_path, password.m_buf, eme, plaintext, longfilenames, siv, chacha, reverse, scryptN, volume_name, disablestreams, longnamemax, deterministicnames, error_mes);
+	bool bResult = config.create(cpath, config_path, password.m_buf, eme, plaintext, longfilenames, siv, chacha, reverse, scryptN, volume_name, disablestreams, longnamemax, deterministicnames, configbackups, dirivbackups, longnamebackups, error_mes);
 	theApp.DoWaitCursor(-1);
 
 	if (!bResult) {
@@ -285,6 +299,18 @@ void CCreatePropertyPage::CreateCryptfs()
 	CString creverse = IsDlgButtonChecked(IDC_REVERSE) ? L"1" : L"0";
 
 	theApp.WriteProfileStringW(L"CreateOptions", L"Reverse", creverse);
+
+	CString cconfigbackups = IsDlgButtonChecked(IDC_CONFIG_BACKUPS) ? L"1" : L"0";
+
+	theApp.WriteProfileStringW(L"CreateOptions", L"ConfigBackups", cconfigbackups);
+
+	CString cdirivbackups = IsDlgButtonChecked(IDC_DIRIV_BACKUPS) ? L"1" : L"0";
+
+	theApp.WriteProfileStringW(L"CreateOptions", L"DirIVBackups", cdirivbackups);
+
+	CString clongnamebackups = IsDlgButtonChecked(IDC_LONGNAME_BACKUPS) ? L"1" : L"0";
+
+	theApp.WriteProfileStringW(L"CreateOptions", L"LongNameBackups", clongnamebackups);
 
 	CComboBox* pLbox = (CComboBox*)GetDlgItem(IDC_FILENAME_ENCRYPTION);
 	if (!pLbox)
@@ -394,6 +420,14 @@ BOOL CCreatePropertyPage::OnInitDialog()
 
 	CString creverse = theApp.GetProfileStringW(L"CreateOptions", L"Reverse", L"0");
 
+	// backups are on unless the user turns them off here. the choice is
+	// remembered in the registry like the other create options
+	CString cconfigbackups = theApp.GetProfileStringW(L"CreateOptions", L"ConfigBackups", L"1");
+
+	CString cdirivbackups = theApp.GetProfileStringW(L"CreateOptions", L"DirIVBackups", L"1");
+
+	CString clongnamebackups = theApp.GetProfileStringW(L"CreateOptions", L"LongNameBackups", L"1");
+
 	//To extract localization-independent text from the registry
 	CString cfnenc;
 	CString cfnenc_tmp = theApp.GetProfileStringW(L"CreateOptions", L"FilenameEncryption", L"AES256-EME");
@@ -412,6 +446,12 @@ BOOL CCreatePropertyPage::OnInitDialog()
 	CheckDlgButton(IDC_DISABLE_STREAMS, cdisablestreams == L"1");
 
 	CheckDlgButton(IDC_REVERSE, creverse == L"1");
+
+	CheckDlgButton(IDC_CONFIG_BACKUPS, cconfigbackups == L"1");
+
+	CheckDlgButton(IDC_DIRIV_BACKUPS, cdirivbackups == L"1");
+
+	CheckDlgButton(IDC_LONGNAME_BACKUPS, clongnamebackups == L"1");
 
 	CComboBox *pBox = (CComboBox*)GetDlgItem(IDC_PATH);
 
@@ -456,6 +496,10 @@ BOOL CCreatePropertyPage::OnInitDialog()
 			pLbox->SelectString(-1, cdataenc);
 		}
 	}
+
+	// the filename encryption combo is fully populated and selected by now,
+	// so the gray-out logic can see the actual selection
+	UpdateBackupsEnabled();
 
 	pLbox = (CComboBox*)GetDlgItem(IDC_LONGNAMEMAX);
 
@@ -511,12 +555,6 @@ BOOL CCreatePropertyPage::OnInitDialog()
 }
 
 
-void CCreatePropertyPage::OnLbnSelchangeFilenameEncryption()
-{
-	// TODO: Add your control notification handler code here
-}
-
-
 void CCreatePropertyPage::OnCbnSelchangePath()
 {
 	// TODO: Add your control notification handler code here
@@ -535,6 +573,8 @@ void CCreatePropertyPage::OnClickedReverse()
 	BOOL bIsChecked = IsDlgButtonChecked(IDC_REVERSE);
 
 	pEncBox->SelectString(-1, data_encryption_types[bIsChecked ? AES256_SIV_INDEX : AES256_GCM_INDEX]);
+
+	UpdateBackupsEnabled();
 	
 }
 
@@ -578,12 +618,16 @@ void CCreatePropertyPage::OnClickedLongFileNames()
 	if (pLbox) {
 		pLbox->EnableWindow(IsDlgButtonChecked(IDC_LONG_FILE_NAMES));
 	}
+
+	UpdateBackupsEnabled();
 }
 
 
 void CCreatePropertyPage::OnClickedDeterministicNames()
 {
 	// TODO: Add your control notification handler code here
+
+	UpdateBackupsEnabled();
 }
 
 void CCreatePropertyPage::OnSelchangeScryptn()
@@ -614,4 +658,43 @@ void CCreatePropertyPage::OnSelchangeScryptn()
 	if (pScryptMemReq) {
 		pScryptMemReq->SetWindowText(suffix);
 	}
+}
+
+// diriv and longname .name files exist only in forward mode with encrypted
+// names; a diriv only when the names aren't deterministic and a .name file
+// only when long file names are used, so disable each backup checkbox when
+// there is nothing it could back up
+void CCreatePropertyPage::UpdateBackupsEnabled()
+{
+	bool plaintext = false;
+
+	CWnd *pEncBox = GetDlgItem(IDC_FILENAME_ENCRYPTION);
+
+	if (pEncBox) {
+		// "Plain text" (the localized entry) means filenames aren't encrypted
+		static const CString sPlainText = LocUtils::GetStringFromResources(IDS_PLAIN_TEXT).c_str();
+
+		CString cfenc;
+		pEncBox->GetWindowText(cfenc);
+
+		if (sPlainText.GetLength() > 0 && cfenc == sPlainText)
+			plaintext = true;
+	}
+
+	const bool forward_encrypted = !IsDlgButtonChecked(IDC_REVERSE) && !plaintext;
+
+	const bool have_diriv = forward_encrypted && !IsDlgButtonChecked(IDC_DETERMINISTIC_NAMES);
+
+	const bool have_longname = forward_encrypted && IsDlgButtonChecked(IDC_LONG_FILE_NAMES);
+
+	// the choice is only grayed out here. create() stores the flags as false
+	// when the fs ends up with nothing to back up, so switching the mode back
+	// and forth keeps the setting the user picked
+	auto pDirivChk = GetDlgItem(IDC_DIRIV_BACKUPS);
+	if (pDirivChk)
+		pDirivChk->EnableWindow(have_diriv);
+
+	auto pLongNameChk = GetDlgItem(IDC_LONGNAME_BACKUPS);
+	if (pLongNameChk)
+		pLongNameChk->EnableWindow(have_longname);
 }

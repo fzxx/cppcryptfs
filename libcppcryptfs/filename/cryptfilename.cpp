@@ -68,6 +68,13 @@ bool is_long_name_file(const WCHAR *filename)
 	return len > (LONGNAME_PREFIX_LEN + LONGNAME_SUFFIX_LEN) && !wcsncmp(filename, LONGNAME_PREFIX_W, LONGNAME_PREFIX_LEN) && !wcscmp(filename + len - LONGNAME_SUFFIX_LEN, LONGNAME_SUFFIX_W);
 }
 
+bool is_long_name_backup_file(const WCHAR *filename)
+{
+	size_t len = wcslen(filename);
+
+	return len > (LONGNAME_PREFIX_LEN + LONGNAME_BACKUP_SUFFIX_LEN) && !wcsncmp(filename, LONGNAME_PREFIX_W, LONGNAME_PREFIX_LEN) && !wcscmp(filename + len - LONGNAME_BACKUP_SUFFIX_LEN, LONGNAME_BACKUP_SUFFIX_W);
+}
+
 bool 
 derive_path_iv(CryptContext *con, const WCHAR *path, unsigned char *iv, const char *type)
 {
@@ -284,11 +291,193 @@ public:
 };
 
 
-const WCHAR * // returns UNICODE plaintext filename
-decrypt_filename(CryptContext *con, const BYTE *dir_iv, const WCHAR *path, const WCHAR *filename, wstring& storage)
+// read the encrypted name stored in a gocryptfs longname .name file. the
+// file is opened without creating it, so a missing .name file is reported
+// instead of being replaced by an empty one
+static bool
+read_long_name_file(const wstring& path, wstring& enc_name)
+{
+	char buf[4096];
+
+	HANDLE hFile = ::CreateFile(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (hFile == INVALID_HANDLE_VALUE)
+		return false;
+
+	DWORD nRead = 0;
+
+	BOOL read_ok = ::ReadFile(hFile, buf, sizeof(buf) - 1, &nRead, NULL);
+
+	::CloseHandle(hFile);
+
+	if (!read_ok || nRead < 1)
+		return false;
+
+	buf[nRead] = '\0';
+
+	return utf8_to_unicode(buf, enc_name) != NULL;
+}
+
+// the base64 sha256 part of a gocryptfs.longname.<hash>.name path
+static bool
+get_long_name_hash(const wstring& name_path, wstring& hash)
+{
+	const WCHAR *slash = wcsrchr(name_path.c_str(), '\\');
+
+	wstring base;
+
+	if (slash)
+		base = slash + 1;
+	else
+		base = name_path;
+
+	const size_t prefix_len = sizeof(LONGNAME_PREFIX_W) / sizeof(WCHAR) - 1;
+	const size_t suffix_len = sizeof(LONGNAME_SUFFIX_W) / sizeof(WCHAR) - 1;
+
+	if (base.size() <= prefix_len + suffix_len
+		|| wcsncmp(base.c_str(), LONGNAME_PREFIX_W, prefix_len)
+		|| wcscmp(base.c_str() + base.size() - suffix_len, LONGNAME_SUFFIX_W))
+		return false;
+
+	hash = base.substr(prefix_len, base.size() - prefix_len - suffix_len);
+
+	return true;
+}
+
+// true when the encrypted name stored in a .name file hashes to the hash in
+// the long name, following encrypt_filename()
+static bool
+long_name_hash_matches(const wstring& hash, const wstring& enc_name, const CryptConfig *config)
+{
+	string utf8;
+
+	if (!unicode_to_utf8(enc_name.c_str(), utf8))
+		return false;
+
+	BYTE sum[SHA256_LEN];
+
+	if (!sha256(utf8, sum))
+		return false;
+
+	wstring sum_hash;
+
+	if (!base64_encode(sum, sizeof(sum), sum_hash, true, !config->m_Raw64))
+		return false;
+
+	return sum_hash == hash;
+}
+
+// keep a .bak copy next to a .name file, so a lost .name file can be
+// recovered. only runs when the fs asked for longname backups and is not
+// mounted read-only.
+// known_enc_name is the encrypted name the caller has already read from the
+// .name file and checked, so the file isn't read again here
+static void
+ensure_long_name_backup(CryptContext *con, const wstring& name_path, const wstring& known_enc_name = wstring())
+{
+	if (!con || !con->GetConfig()->m_LongNameBackups || con->m_read_only)
+		return;
+
+	wstring enc_name = known_enc_name;
+
+	if (enc_name.size() < 1) {
+
+		wstring hash;
+
+		if (!get_long_name_hash(name_path, hash))
+			return;
+
+		// only copy a .name file whose contents match the hash in its file name,
+		// so a damaged primary can't become a damaged backup
+		if (!read_long_name_file(name_path, enc_name) || !long_name_hash_matches(hash, enc_name, con->GetConfig()))
+			return;
+	}
+
+	wstring bak = bak_file_path(name_path);
+
+	// the backup is only usable while it holds the same encrypted name as the
+	// primary, so an empty or foreign one is replaced and a later recovery
+	// still finds the name
+	wstring bak_name;
+
+	if (read_long_name_file(bak, bak_name) && bak_name == enc_name)
+		return;
+
+	copy_file_to_bak(name_path);
+}
+
+// put the .bak copy back in place of a missing or damaged .name file
+static void
+restore_long_name_from_bak(CryptContext *con, const wstring& name_path)
+{
+	if (con && con->m_read_only)
+		return;
+
+	restore_file_from_bak(name_path);
+}
+
+// decode an encrypted name (the text stored in a .name file, or the encrypted
+// name itself) and write the plaintext name to storage. the stream suffix, if
+// any, is decrypted and appended too. returns false if the text is not a valid
+// encrypted name
+static bool
+decrypt_encrypted_name(CryptContext *con, const BYTE *dir_iv, const wstring& enc_name,
+	const wstring& stream, bool have_stream, wstring& storage)
 {
 	static ValidFileNameCharChecker char_checker;
 
+	vector<unsigned char> ctstorage;
+
+	if (!base64_decode(enc_name.c_str(), ctstorage, true, !con->GetConfig()->m_Raw64))
+		return false;
+
+	if (ctstorage.size() < 1)
+		return false;
+
+	if (!con->GetConfig()->m_EMENames) {
+		// CBC names no longer supported
+		return false;
+	}
+
+	EmeBuffer_t buffer;
+
+	if (!EmeTransform(&con->m_eme, (BYTE*)dir_iv, &ctstorage[0], (int)ctstorage.size(), false, buffer))
+		return false;
+
+	BYTE* pt = buffer.get();
+
+	int origLen = unPad16(pt, (int)ctstorage.size());
+
+	if (origLen < 0)
+		return false;
+
+	pt[origLen] = '\0';
+
+	const WCHAR *ws = utf8_to_unicode((const char *)pt, storage);
+
+	if (!char_checker.is_valid(ws, false))
+		return false;
+
+	if (have_stream && ws) {
+		wstring dec_stream;
+		if (decrypt_stream_name(con, dir_iv, stream.c_str(), dec_stream)) {
+			if (!char_checker.is_valid(dec_stream.c_str(), true)) {
+				storage += L":"; // if failure use invalid empty stream name
+			} else {
+				storage += dec_stream;
+			}
+		} else {
+			storage += L":"; // if failure use invalid empty stream name
+		}
+	}
+
+	return true;
+}
+
+
+const WCHAR * // returns UNICODE plaintext filename
+decrypt_filename(CryptContext *con, const BYTE *dir_iv, const WCHAR *path, const WCHAR *filename, wstring& storage)
+{
 	if (con->GetConfig()->m_PlaintextNames) {
 		storage = filename;
 		return &storage[0];
@@ -299,99 +488,63 @@ decrypt_filename(CryptContext *con, const BYTE *dir_iv, const WCHAR *path, const
 
 	bool have_stream = get_file_stream(filename, &file_without_stream, &stream);
 
-	vector<unsigned char> ctstorage;
-
-	char longname_buf[4096];
-
-	wstring longname_storage;
-
 	if (!wcsncmp(file_without_stream.c_str(), longname_prefix, sizeof(longname_prefix)/sizeof(longname_prefix[0])-1)) {
+
 		if (con->GetConfig()->m_reverse) {
 			if (decrypt_reverse_longname(con, file_without_stream.c_str(), path, dir_iv, storage))
 				return &storage[0];
 			else
 				return nullptr;
-		} else {
-			wstring fullpath = path;
-			if (fullpath[fullpath.size() - 1] != '\\')
-				fullpath.push_back('\\');
-
-			fullpath += file_without_stream.c_str();
-			fullpath += longname_suffix;
-
-			HANDLE hFile = CreateFile(&fullpath[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-			if (hFile == INVALID_HANDLE_VALUE)
-				return NULL;
-
-			DWORD nRead;
-
-			if (!ReadFile(hFile, longname_buf, sizeof(longname_buf)-1, &nRead, NULL)) {
-				CloseHandle(hFile);
-				return NULL;
-			}
-
-			CloseHandle(hFile);
-
-			if (nRead < 1)
-				return NULL;
-
-			longname_buf[nRead] = '\0';
-
-			if (!utf8_to_unicode(longname_buf, longname_storage))
-				return NULL;
-
-			file_without_stream = &longname_storage[0];
-		}
-	}
-
-	if (!base64_decode(file_without_stream.c_str(), ctstorage, true, !con->GetConfig()->m_Raw64))
-		return NULL;
-
-	if (con->GetConfig()->m_EMENames) {
-
-		EmeBuffer_t buffer;
-
-		if (!EmeTransform(&con->m_eme, (BYTE*)dir_iv, &ctstorage[0], (int)ctstorage.size(), false, buffer))
-			return NULL;
-
-		BYTE* pt = buffer.get();
-
-		int origLen = unPad16(pt, (int)ctstorage.size());
-
-		if (origLen < 0) {			
-			return NULL;
 		}
 
+		wstring fullpath = path;
+		if (fullpath[fullpath.size() - 1] != '\\')
+			fullpath.push_back('\\');
 
-		pt[origLen] = '\0';
+		fullpath += file_without_stream.c_str();
+		fullpath += longname_suffix;
 
-		const WCHAR *ws = utf8_to_unicode((const char *)pt, storage);		
+		wstring bak_path = bak_file_path(fullpath);
 
-		if (!char_checker.is_valid(ws, false))
+		wstring hash;
+
+		if (!get_long_name_hash(fullpath, hash))
 			return NULL;
 
-		if (have_stream && ws) {
-			wstring dec_stream;
-			if (decrypt_stream_name(con, dir_iv, stream.c_str(), dec_stream)) {
-				if (!char_checker.is_valid(dec_stream.c_str(), true)) {
-					storage += L":"; // if failure use invalid empty stream name
-				} else {
-					storage += dec_stream;
-				}
-				ws = storage.c_str();
-			} else {
-				storage += L":"; // if failure use invalid empty stream name
-				ws = storage.c_str();
-			}
+		// the .name file holds the encrypted name this long entry stands for.
+		// when the .name file is missing or its contents don't decrypt, the
+		// .bak copy next to it is tried instead, so the entry stays accessible
+		for (int attempt = 0; attempt < 2; attempt++) {
+
+			wstring enc_name;
+
+			if (!read_long_name_file(attempt ? bak_path : fullpath, enc_name))
+				continue;
+
+			// the file name carries the sha256 of the encrypted name, so a
+			// stale or foreign .name/.name.bak can't stand in for another
+			// entry's name
+			if (!long_name_hash_matches(hash, enc_name, con->GetConfig()))
+				continue;
+
+			if (!decrypt_encrypted_name(con, dir_iv, enc_name, stream, have_stream, storage))
+				continue;
+
+			if (attempt)
+				restore_long_name_from_bak(con, fullpath);
+			else
+				ensure_long_name_backup(con, fullpath, enc_name);
+
+			return storage.c_str();
 		}
 
-		return ws;
-
-	} else {
-		// CBC names no longer supported
 		return NULL;
 	}
+
+	if (!decrypt_encrypted_name(con, dir_iv, file_without_stream, stream, have_stream, storage))
+		return NULL;
+
+	return storage.c_str();
 }
 
 static const WCHAR *
@@ -861,7 +1014,7 @@ encrypt_path(CryptContext *con, const WCHAR *path, wstring& storage, string *act
 }
 
 #ifdef _WIN32
-bool write_encrypted_long_name(const WCHAR *filePath, const string& enc_data)
+bool write_encrypted_long_name(CryptContext *con, const WCHAR *filePath, const string& enc_data)
 {
 	if (enc_data.size() < 1)
 		return false;
@@ -876,8 +1029,12 @@ bool write_encrypted_long_name(const WCHAR *filePath, const string& enc_data)
 
 	path += longname_suffix;
 
-	if (PathFileExists(&path[0]))
+	if (PathFileExists(&path[0])) {
+		// already there. make sure the backup copy exists too, e.g. when the
+		// fs was created before backups were turned on
+		ensure_long_name_backup(con, path);
 		return true;
+	}
 
 	HANDLE hFile = CreateFile(&path[0], GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -886,6 +1043,7 @@ bool write_encrypted_long_name(const WCHAR *filePath, const string& enc_data)
 
 	if (GetLastError() == ERROR_ALREADY_EXISTS) {
 		CloseHandle(hFile);
+		ensure_long_name_backup(con, path);
 		return true;
 	}
 
@@ -898,7 +1056,19 @@ bool write_encrypted_long_name(const WCHAR *filePath, const string& enc_data)
 
 	CloseHandle(hFile);
 
-	return nWritten == enc_data.size();
+	if (nWritten != enc_data.size())
+		return false;
+
+	// the encrypted name just written is known, so the backup copy doesn't
+	// have to be checked against a fresh read of the file
+	wstring enc_name;
+
+	if (utf8_to_unicode(enc_data.c_str(), enc_name))
+		ensure_long_name_backup(con, path, enc_name);
+	else
+		ensure_long_name_backup(con, path);
+
+	return true;
 
 }
 
@@ -956,6 +1126,160 @@ bool
 rt_is_virtual_file(CryptContext *con, LPCWSTR FileName)
 {
 	return rt_is_dir_iv_file(con, FileName) || rt_is_name_file(con, FileName);
+}
+
+// drop the \\?\ prefix prepare_basedir() adds. the UNC form
+// \\?\UNC\server\share becomes \\server\share, so the path compares equal
+// to one the user wrote normally
+static void
+normalize_base_path(wstring& path)
+{
+	if (path.size() > 8 && !_wcsnicmp(path.c_str(), L"\\\\?\\UNC\\", 8)) {
+		path = wstring(L"\\\\") + path.substr(8);
+	} else if (path.size() > 4 && !wcsncmp(path.c_str(), L"\\\\?\\", 4)) {
+		path.erase(0, 4);
+	}
+}
+
+// turn a path into an absolute one. a relative --config path is resolved the
+// way opening it does, against the current directory, so it compares equal to
+// the directory it really points into
+static bool
+make_absolute_path(wstring& path)
+{
+	if (path.size() < 1)
+		return false;
+
+	wstring buf(path.size() + MAX_PATH, L'\0');
+
+	DWORD n = ::GetFullPathNameW(path.c_str(), static_cast<DWORD>(buf.size()), &buf[0], NULL);
+
+	if (n == 0)
+		return false;
+
+	if (n >= buf.size()) {
+		buf.resize(n);
+		n = ::GetFullPathNameW(path.c_str(), static_cast<DWORD>(buf.size()), &buf[0], NULL);
+		if (n == 0 || n >= buf.size())
+			return false;
+	}
+
+	buf.resize(n);
+	path = buf;
+
+	return true;
+}
+
+// true when the config file at path is a file of the base directory itself. a
+// config in another directory is not part of the volume, so files carrying its
+// name stay ordinary entries there
+static bool
+config_file_in_basedir(CryptConfig *cfg, const wstring& path)
+{
+	if (path.size() < 1 || cfg->m_basedir.size() < 1)
+		return false;
+
+	wstring config_path = path;
+	wstring basedir = cfg->m_basedir;
+
+	normalize_base_path(config_path);
+	normalize_base_path(basedir);
+
+	if (!make_absolute_path(config_path) || !make_absolute_path(basedir))
+		return false;
+
+	const WCHAR *slash = wcsrchr(config_path.c_str(), '\\');
+
+	if (!slash)
+		return false;
+
+	// cut off the \name, which leaves the parent directory of the config
+	config_path.erase(slash - config_path.c_str());
+
+	// C:\ and C: are the same directory, so a drive root keeps its backslash
+	// trimmed down to the colon
+	while (config_path.size() > 2 && config_path[config_path.size() - 1] == '\\')
+		config_path.erase(config_path.size() - 1);
+
+	while (basedir.size() > 2 && basedir[basedir.size() - 1] == '\\')
+		basedir.erase(basedir.size() - 1);
+
+	return _wcsicmp(config_path.c_str(), basedir.c_str()) == 0;
+}
+
+// the config path the volume treats as its own. a config restored for this
+// session is the .bak file standing in for the primary, so it is the primary
+// path that names it
+static void
+config_primary_path(const CryptConfig *cfg, wstring& path)
+{
+	path = cfg->m_configPath;
+
+	if (cfg->m_sessionOnlyRestore && path.size() > 4
+		&& !_wcsnicmp(path.c_str() + path.size() - 4, L".bak", 4))
+		path.erase(path.size() - 4);
+}
+
+// the file name part of a path, either separator allowed
+static const WCHAR *
+path_file_name(const wstring& path)
+{
+	const WCHAR *slash = wcsrchr(path.c_str(), '\\');
+
+	const WCHAR *fwd = wcsrchr(path.c_str(), '/');
+
+	if (fwd && (!slash || fwd > slash))
+		slash = fwd;
+
+	return slash ? slash + 1 : path.c_str();
+}
+
+// true when filename, a file of the base directory, is the config file of the
+// volume or one of its copies: the file itself, its automatic .bak backup (see
+// bak_file_path()) and the --recover rollback copy. the config may carry the
+// default name or one chosen explicitly, and only a config inside the base
+// directory has such files
+bool
+is_config_file_name(CryptContext *con, LPCWSTR filename)
+{
+	CryptConfig *cfg = con->GetConfig();
+
+	if (cfg->m_configPath.size() < 1)
+		return false;
+
+	wstring path;
+
+	config_primary_path(cfg, path);
+
+	const wstring name = path_file_name(path);
+
+	// cheap rejection first: only a name the config path can carry is worth
+	// the path resolution below
+	if (lstrcmpi(filename, name.c_str())
+		&& lstrcmpi(filename, (name + L".bak").c_str())
+		&& lstrcmpi(filename, (name + CONFIG_RECOVER_BAK_SUFFIX).c_str()))
+		return false;
+
+	return config_file_in_basedir(cfg, path);
+}
+
+// true when filename is the reverse config file the volume was read from, i.e.
+// the file the mounted volume shows as gocryptfs.conf: it is the .bak copy
+// while a config restored for this session stands in for the primary. a config
+// path outside the base directory is not a file of the volume, so no name of
+// it matches here
+bool
+is_reverse_config_filename(CryptContext *con, LPCWSTR filename)
+{
+	CryptConfig *cfg = con->GetConfig();
+
+	if (!cfg->m_reverse || cfg->m_configPath.size() < 1)
+		return false;
+
+	if (lstrcmpi(filename, path_file_name(cfg->m_configPath)))
+		return false;
+
+	return config_file_in_basedir(cfg, cfg->m_configPath);
 }
 
 const WCHAR *

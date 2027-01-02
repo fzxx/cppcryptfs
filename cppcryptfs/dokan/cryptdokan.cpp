@@ -506,7 +506,7 @@ CryptCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
         }
 
         if (actual_encrypted.size() > 0) {
-          if (!write_encrypted_long_name(filePath, actual_encrypted)) {
+          if (!write_encrypted_long_name(GetContext(), filePath, actual_encrypted)) {
             error = GetLastError();
             DbgPrint(L"\twrite long error code = %d\n\n", error);
             status = ToNtStatus(error);
@@ -542,7 +542,7 @@ CryptCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
         }
 
         if (actual_encrypted.size() > 0) {
-          if (!write_encrypted_long_name(filePath, actual_encrypted)) {
+          if (!write_encrypted_long_name(GetContext(), filePath, actual_encrypted)) {
             error = GetLastError();
             DbgPrint(L"\twrite long name error code = %d\n\n", error);
             status = ToNtStatus(error);
@@ -583,7 +583,7 @@ CryptCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
         status = ToNtStatus(error);
       } else {
         if (actual_encrypted.size() > 0) {
-          if (!write_encrypted_long_name(filePath, actual_encrypted)) {
+          if (!write_encrypted_long_name(GetContext(), filePath, actual_encrypted)) {
             error = GetLastError();
             DbgPrint(L"\terror code = %d\n\n", error);
             status = ToNtStatus(error);
@@ -672,7 +672,7 @@ CryptCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
     } else {
 
       if (actual_encrypted.size() > 0) {
-        if (!write_encrypted_long_name(filePath, actual_encrypted)) {
+        if (!write_encrypted_long_name(GetContext(), filePath, actual_encrypted)) {
           error = GetLastError();
           DbgPrint(L"\twrite long name error code = %d\n\n", error);
           status = ToNtStatus(error);
@@ -1205,7 +1205,7 @@ static NTSTATUS CryptMoveFileInternal(LPCWSTR FileName, // existing file name
     }
 
     if (actual_encrypted.size() > 0) {
-      if (!write_encrypted_long_name(newFilePath, actual_encrypted)) {
+      if (!write_encrypted_long_name(GetContext(), newFilePath, actual_encrypted)) {
         DWORD error = GetLastError();
         DbgPrint(L"\tMoveFile failed2 code = %d\n", error);
         return ToNtStatus(error);
@@ -2024,6 +2024,80 @@ static DWORD WINAPI CryptThreadProc(_In_ LPVOID lpParameter
   return (DWORD)status;
 }
 
+// read the config file, check it and unlock its key. a config file that can't
+// be read, that fails the checks or whose key the password does not decrypt
+// can be damaged in place, so the .bak copy next to it is tried before the
+// mount is given up. restore_config_from_bak() decides whether a backup may
+// take over and validates it first, so a stale or foreign one can't stand in
+// for a working config. notice gets the message to show after the mount when a
+// backup was taken over
+static bool load_config(CryptConfig *config, const WCHAR *config_path, const WCHAR *password,
+                        bool reverse, bool readonly, wstring& mes, wstring& notice) {
+  // err gets the reason the backup couldn't be used added to it
+  auto restore = [&](bool after_decrypt_failure, wstring& err) {
+    wstring restore_mes;
+
+    if (!config->restore_config_from_bak(password, config->m_reverse, readonly, restore_mes, after_decrypt_failure)) {
+      if (restore_mes.length() > 0) {
+        if (err.length() > 0)
+          err += L"\n";
+        err += restore_mes;
+      }
+      return false;
+    }
+
+    notice = LocUtils::GetStringFromResources(IDS_CONFIG_RESTORED_FROM_BAK);
+
+    DbgPrint(L"mount: restored config file %s from its .bak\n", config->m_configPath.c_str());
+
+    return true;
+  };
+
+  if (!config->read(mes, config_path, reverse)) {
+    // only a config file that is itself unreadable or damaged may be replaced,
+    // and only by a .bak that passes validation first. a read-only mount (the
+    // read-only option, reverse mode, or read-only media) uses the backup for
+    // this session without writing the primary config file back
+    if (mes.length() < 1)
+      mes = LocUtils::GetStringFromResources(IDS_UNABLE_LOAD_CONF);
+
+    if (!restore(false, mes))
+      return false;
+  }
+
+  wstring check_mes;
+
+  if (!config->check_config(check_mes)) {
+    // a config that parses but fails these checks may still be a damaged
+    // file. a config from a newer format (version != 2) is never replaced
+    if (config->m_Version != 2 || !restore(false, check_mes)) {
+      mes = check_mes;
+      return false;
+    }
+
+    if (!config->check_config(check_mes)) {
+      mes = check_mes;
+      return false;
+    }
+  }
+
+  if (!config->decrypt_key(password)) {
+    // the config file read and passed check_config(), but the key does not
+    // decrypt with this password. the encrypted key or the salt can be
+    // damaged in place, so a .bak holding the same key material is tried
+    // before reporting a wrong password
+    if (!restore(true, check_mes) || !config->decrypt_key(password)) {
+      mes = LocUtils::GetStringFromResources(IDS_PASS_INCORRECT);
+      return false;
+    }
+  }
+
+  if (notice.length() > 0)
+    mes = notice;
+
+  return true;
+}
+
 int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
                    const WCHAR *config_path, const WCHAR *password,
                    wstring &mes, bool reverse, bool readonly, const CryptMountOptions& opts) {
@@ -2165,19 +2239,13 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
 
     dokanOptions->MountPoint = tdata->mountpoint.c_str();
 
-    if (!config->read(mes, config_path, reverse)) {
-      if (mes.length() < 1) {
-        mes = LocUtils::GetStringFromResources(IDS_UNABLE_LOAD_CONF);
-      }
-      throw(-1);
-    }
+    // non-fatal notices (config or diriv restored) shown after a good mount
+    wstring restore_notice;
 
-    wstring config_error_mes;
-
-    if (!config->check_config(config_error_mes)) {
-      mes = &config_error_mes[0];
+    // read the config file, check it and unlock its key; a damaged config
+    // file is replaced by its validated .bak copy inside load_config()
+    if (!load_config(config, config_path, password, reverse, readonly, mes, restore_notice))
       throw(-1);
-    }
 
 #ifdef WINDOWS_GRATUITOUS_UPPERCASING // was fixed by Dokany 1.2.0.1000
 	// reverse-mode filesystems won't work when mounted to an empty dir for the reason given below.
@@ -2193,11 +2261,6 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
 		throw(-1);
 	}
 #endif
-	
-    if (!config->decrypt_key(password)) {
-      mes = LocUtils::GetStringFromResources(IDS_PASS_INCORRECT);
-      throw(-1);
-    }
 
     if (config->m_EMENames) {
       try {
@@ -2219,11 +2282,14 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
       }
     }
 
-    config->init_serial(con);
+    // remember the write-protected state before the first diriv read, so a
+    // read-only mount doesn't try to create .bak files. the backing volume can
+    // be read-only itself, so its flags are read here, ahead of the diriv read
+    con->m_read_only = config->m_reverse || readonly;
 
     WCHAR fs_name[256];
 
-    DWORD fs_flags;
+    DWORD fs_flags = 0;
 
     WCHAR rbuf[4];
     rbuf[0] = config->get_base_drive_letter();
@@ -2234,6 +2300,32 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
     BOOL bGotVI =
         GetVolumeInformationW(rbuf, NULL, 0, NULL, NULL, &fs_flags, fs_name,
                               sizeof(fs_name) / sizeof(fs_name[0]) - 1);
+
+    if (bGotVI && (fs_flags & FILE_READ_ONLY_VOLUME)) {
+      dokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
+      con->m_read_only = true;
+    }
+
+    // a forward volume needs its root diriv to read any filename in the root.
+    // check it now, so a lost diriv doesn't mount as an apparently empty fs
+    if (!config->m_reverse && config->DirIV()) {
+      unsigned char root_diriv[DIR_IV_LEN];
+      bool diriv_restored = false;
+
+      if (!get_dir_iv(con, config->GetBaseDir(), root_diriv, &diriv_restored)) {
+        mes = LocUtils::GetStringFromResources(IDS_ROOT_DIRIV_UNREADABLE);
+        throw(-1);
+      }
+
+      if (diriv_restored) {
+        if (restore_notice.length() > 0)
+          restore_notice += L"\n";
+        restore_notice += LocUtils::GetStringFromResources(IDS_DIRIV_RESTORED_FROM_BAK);
+        mes = restore_notice;
+      }
+    }
+
+    config->init_serial(con);
 
     if (bGotVI) {
 
@@ -2264,19 +2356,14 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
       if (config->m_VolumeName.size() > maxlength)
         config->m_VolumeName.erase(maxlength, wstring::npos);
 
-	  if (fs_flags & FILE_READ_ONLY_VOLUME) {
-		  dokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
-		  con->m_read_only = true;
-	  }
-
     } else {
       DWORD lasterr = GetLastError();
       DbgPrint(L"GetVolumeInformation failed, lasterr = %u\n", lasterr);
     }
 
     if (config->m_reverse || readonly) {
+      // m_read_only was already set before the first diriv read
       dokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
-	  con->m_read_only = true;
     } else if (opts.mountmanager) {
       if (opts.mountmanagerwarn && !have_security_name_privilege()) {
 
@@ -2367,6 +2454,17 @@ int mount_crypt_fs(const WCHAR* mountpoint, const WCHAR *path,
       }
       throw(-1);
     }
+
+    // the volume is mounted -- make sure a .bak copy of the config file exists
+    // so future mounts can recover from it if the config file gets damaged.
+    // the copy is kept current when the config file is rewritten (password or
+    // volume name change); this creates it again when it is missing, e.g. when
+    // EnableConfigBackups was turned on after the fs was created. best-effort,
+    // a failed backup doesn't affect the mount. m_read_only already covers
+    // reverse mode, the read-only option and a read-only backing volume, so
+    // none of those write to the base directory
+    if (!con->m_read_only)
+      config->backup_config_file();
 
   } catch (...) {
     retval = -1;
